@@ -4,6 +4,7 @@
  */
 import { nowIso } from '../lib/ids.js';
 import { telegram } from '../services/telegram.js';
+import { checkAccount } from '../services/dropbox.js';
 
 async function check(name, fn) {
   try {
@@ -53,13 +54,26 @@ export async function healthReport(env) {
   );
 
   checks.push(
-    await check('r2', async () => {
-      if (!env.MEDIA) throw new Error('MEDIA binding not configured');
-      const probe = `_health/${Date.now()}.txt`;
-      await env.MEDIA.put(probe, 'ok', { httpMetadata: { contentType: 'text/plain' } });
-      const read = await env.MEDIA.get(probe);
-      await env.MEDIA.delete(probe);
-      return { read_ok: Boolean(read) };
+    await check('dropbox', async () => {
+      const { results } = await db
+        .prepare('SELECT id, label, enabled FROM dropbox_accounts ORDER BY created_at')
+        .all();
+      const rows = results || [];
+      const statuses = [];
+      for (const row of rows) {
+        if (!row.enabled) {
+          statuses.push({ label: row.label, health: 'disabled', verified: false });
+          continue;
+        }
+        const account = await db.prepare('SELECT * FROM dropbox_accounts WHERE id = ?').bind(row.id).first();
+        const result = await checkAccount(db, env, account);
+        statuses.push({ label: row.label, health: result.ok ? 'healthy' : 'error', error: result.error || null, verified: result.ok });
+      }
+      return {
+        accounts: rows.length,
+        healthy: statuses.filter((s) => s.health === 'healthy').length,
+        statuses,
+      };
     })
   );
 
@@ -68,17 +82,6 @@ export async function healthReport(env) {
       if (!env.IMPORT_QUEUE) throw new Error('IMPORT_QUEUE binding not configured');
       const { results } = await db.prepare('SELECT status, COUNT(*) AS n FROM jobs GROUP BY status').all();
       return { bound: true, jobs: Object.fromEntries((results || []).map((r) => [r.status, r.n])) };
-    })
-  );
-
-  checks.push(
-    await check('dropbox', async () => {
-      const { results } = await db
-        .prepare('SELECT id, label, enabled, health, health_error FROM dropbox_accounts ORDER BY created_at')
-        .all();
-      const rows = results || [];
-      const healthy = rows.filter((r) => r.health === 'healthy' && r.enabled).length;
-      return { accounts: rows.length, healthy, statuses: rows.map((r) => ({ label: r.label, health: r.health, error: r.health_error })) };
     })
   );
 

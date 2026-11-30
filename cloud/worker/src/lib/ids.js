@@ -6,12 +6,17 @@ export function nowIso() {
   return new Date().toISOString();
 }
 
-/** Stable object keys: never derived from editable display text. */
-export function audioKey(trackId, ext = 'mp3') {
-  return `audio/${trackId}.${ext}`;
+/**
+ * Stable Dropbox object paths, derived from track IDs only — never from
+ * editable display text. Dropbox is the only persistent file storage:
+ *   /SONORA/audio/{trackId}/original.{ext}
+ *   /SONORA/covers/{trackId}/cover.{ext}
+ */
+export function dropboxAudioPath(trackId, ext = 'mp3') {
+  return `/SONORA/audio/${trackId}/original.${ext}`;
 }
-export function coverKey(trackId, ext = 'jpg') {
-  return `covers/${trackId}.${ext}`;
+export function dropboxCoverPath(trackId, ext = 'jpg') {
+  return `/SONORA/covers/${trackId}/cover.${ext}`;
 }
 
 export function secondsToDisplay(seconds) {

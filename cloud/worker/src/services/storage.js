@@ -1,27 +1,43 @@
 /**
- * R2 + D1 storage coordination. No cross-provider transaction exists, so every
- * step is recorded with an idempotency key and re-runs are safe.
+ * Dropbox + D1 storage coordination. Dropbox is the only persistent file
+ * storage; D1 (track_storage) is the account-aware pool record for every
+ * object: track, type, account, path, size, content type, hash, and state.
+ * No cross-service transaction exists, so every step is recorded with an
+ * idempotency key and re-runs are safe.
  */
-import { audioKey, coverKey, nowIso } from '../lib/ids.js';
+import { nowIso } from '../lib/ids.js';
 
 export const STORAGE_STATES = ['pending', 'uploading', 'stored', 'failed', 'deleted'];
 
-export async function beginOperation(db, { trackId, provider, objectKey }) {
+/** Only 'dropbox' is a valid provider now; anything else is a programming error. */
+function assertDropboxProvider(provider) {
+  if (provider !== 'dropbox') throw new Error(`unknown storage provider: ${provider}`);
+}
+
+export async function beginOperation(
+  db,
+  { trackId, provider = 'dropbox', objectKey, objectType = 'audio', accountId = null, contentType = null }
+) {
+  assertDropboxProvider(provider);
   const idempotencyKey = `${trackId}:${provider}:${objectKey}`;
   await db
     .prepare(
-      `INSERT INTO track_storage (track_id, provider, object_key, state, idempotency_key, updated_at)
-       VALUES (?, ?, ?, 'uploading', ?, ?)
+      `INSERT INTO track_storage (track_id, provider, object_key, object_type, dropbox_account_id, content_type, state, idempotency_key, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, 'uploading', ?, ?)
        ON CONFLICT (track_id, provider, object_key) DO UPDATE SET
          state = CASE WHEN track_storage.state = 'stored' THEN 'stored' ELSE 'uploading' END,
+         object_type = excluded.object_type,
+         dropbox_account_id = excluded.dropbox_account_id,
+         content_type = excluded.content_type,
          updated_at = excluded.updated_at`
     )
-    .bind(trackId, provider, objectKey, idempotencyKey, nowIso())
+    .bind(trackId, provider, objectKey, objectType, accountId, contentType, idempotencyKey, nowIso())
     .run();
   return idempotencyKey;
 }
 
-export async function completeOperation(db, { trackId, provider, objectKey, sizeBytes, checksum }) {
+export async function completeOperation(db, { trackId, provider = 'dropbox', objectKey, sizeBytes, checksum }) {
+  assertDropboxProvider(provider);
   await db
     .prepare(
       `UPDATE track_storage SET state='stored', size_bytes=?, checksum=?, last_error=NULL, updated_at=?
@@ -31,7 +47,8 @@ export async function completeOperation(db, { trackId, provider, objectKey, size
     .run();
 }
 
-export async function failOperation(db, { trackId, provider, objectKey, error }) {
+export async function failOperation(db, { trackId, provider = 'dropbox', objectKey, error }) {
+  assertDropboxProvider(provider);
   await db
     .prepare(
       `UPDATE track_storage SET state='failed', last_error=?, updated_at=?
@@ -41,79 +58,60 @@ export async function failOperation(db, { trackId, provider, objectKey, error })
     .run();
 }
 
-/** True only when every required provider operation reached 'stored'. */
-export async function allStored(db, trackId, required) {
+/** True only when every required object type reached 'stored'. */
+export async function allStored(db, trackId, requiredObjectTypes) {
   const { results } = await db
-    .prepare('SELECT provider, state FROM track_storage WHERE track_id = ?')
+    .prepare('SELECT object_type, state FROM track_storage WHERE track_id = ? AND provider = ?')
+    .bind(trackId, 'dropbox')
+    .all();
+  const states = new Map();
+  for (const r of results || []) {
+    if (r.state === 'stored') states.set(r.object_type, 'stored');
+    else if (!states.has(r.object_type)) states.set(r.object_type, r.state);
+  }
+  return requiredObjectTypes.every((t) => states.get(t) === 'stored');
+}
+
+/** Record (or refresh) one Dropbox object in the D1 pool, idempotently. */
+export async function recordDropboxObject(
+  db,
+  { trackId, objectType, accountId, path, sizeBytes = null, checksum = null, contentType = null, state = 'stored' }
+) {
+  const idempotencyKey = `${trackId}:dropbox:${path}`;
+  await db
+    .prepare(
+      `INSERT INTO track_storage (track_id, provider, object_key, object_type, dropbox_account_id, content_type, state, size_bytes, checksum, idempotency_key, updated_at)
+       VALUES (?, 'dropbox', ?, ?, ?, ?, ?, ?, ?, ?, ?)
+       ON CONFLICT (track_id, provider, object_key) DO UPDATE SET
+         object_type = excluded.object_type,
+         dropbox_account_id = excluded.dropbox_account_id,
+         content_type = excluded.content_type,
+         state = excluded.state,
+         size_bytes = excluded.size_bytes,
+         checksum = excluded.checksum,
+         updated_at = excluded.updated_at`
+    )
+    .bind(trackId, path, objectType, accountId, contentType, state, sizeBytes, checksum, idempotencyKey, nowIso())
+    .run();
+  return idempotencyKey;
+}
+
+/** Every Dropbox object recorded for a track, audio first. */
+export async function storedObjectsForTrack(db, trackId) {
+  const { results } = await db
+    .prepare(
+      `SELECT track_id, provider, object_key, object_type, dropbox_account_id, content_type, state, size_bytes, checksum, idempotency_key, last_error, updated_at
+       FROM track_storage WHERE track_id = ? AND provider = 'dropbox'
+       ORDER BY object_type ASC, object_key ASC`
+    )
     .bind(trackId)
     .all();
-  const states = new Map((results || []).map((r) => [r.provider, r.state]));
-  return required.every((p) => states.get(p) === 'stored');
+  return results || [];
 }
 
-export async function putR2(env, key, bytes, contentType) {
-  if (!env.MEDIA) throw new Error('R2 binding MEDIA is not configured');
-  await env.MEDIA.put(key, bytes, {
-    httpMetadata: { contentType, cacheControl: 'public, max-age=31536000, immutable' },
-  });
+export async function markObjectDeleted(db, { trackId, objectKey }) {
+  await db
+    .prepare(`UPDATE track_storage SET state='deleted', updated_at=? WHERE track_id=? AND provider='dropbox' AND object_key=?`)
+    .bind(nowIso(), trackId, objectKey)
+    .run();
 }
-
-/** Range-aware read for seeking. Returns 416 for unsatisfiable ranges. */
-export async function getR2Object(env, key, rangeHeader) {
-  if (!env.MEDIA) throw new Error('R2 binding MEDIA is not configured');
-  const meta = await env.MEDIA.head(key);
-  if (!meta) return null;
-  const size = meta.size;
-  const etag = meta.httpEtag || `"${meta.etag}"`;
-  const baseHeaders = {
-    'content-type': meta.httpMetadata?.contentType || 'application/octet-stream',
-    'accept-ranges': 'bytes',
-    etag,
-    'cache-control': meta.httpMetadata?.cacheControl || 'public, max-age=31536000, immutable',
-  };
-
-  if (rangeHeader) {
-    const match = /^bytes=(\d*)-(\d*)$/.exec(rangeHeader.trim());
-    if (!match) return { status: 416, headers: { ...baseHeaders, 'content-range': `bytes */${size}` } };
-    let start = match[1] === '' ? null : Number(match[1]);
-    let end = match[2] === '' ? null : Number(match[2]);
-    if (start === null && end === null) return { status: 416, headers: { ...baseHeaders, 'content-range': `bytes */${size}` } };
-    if (start === null) {
-      start = Math.max(0, size - end);
-      end = size - 1;
-    } else if (end === null || end >= size) {
-      end = size - 1;
-    }
-    if (start > end || start >= size) {
-      return { status: 416, headers: { ...baseHeaders, 'content-range': `bytes */${size}` } };
-    }
-    const object = await env.MEDIA.get(key, { range: { offset: start, length: end - start + 1 } });
-    if (!object) return null;
-    return {
-      status: 206,
-      headers: { ...baseHeaders, 'content-range': `bytes ${start}-${end}/${size}`, 'content-length': String(end - start + 1) },
-      body: object.body,
-    };
-  }
-
-  const object = await env.MEDIA.get(key);
-  if (!object) return null;
-  return { status: 200, headers: { ...baseHeaders, 'content-length': String(size) }, body: object.body };
-}
-
-export async function deleteR2(env, key) {
-  if (!env.MEDIA) throw new Error('R2 binding MEDIA is not configured');
-  await env.MEDIA.delete(key);
-}
-
-export async function deleteR2IfUnreferenced(db, env, key, trackId) {
-  const { results } = await db
-    .prepare('SELECT id FROM tracks WHERE cover_key = ? AND id != ? AND status != ?')
-    .bind(key, trackId, 'deleted')
-    .all();
-  if ((results || []).length) return { deleted: false, reason: 'shared' };
-  await deleteR2(env, key);
-  return { deleted: true };
-}
-
-export { audioKey, coverKey };

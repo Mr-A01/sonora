@@ -2,41 +2,24 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { importTrack } from '../src/jobs/import.js';
 import { cleanupTrack, markDeleted } from '../src/jobs/cleanup.js';
-import { fakeEnv, fakeAi } from './harness.js';
-import { makeMp3 } from './fixtures.js';
+import { fakeEnv, fakeAi, seedDropboxAccount, stubExternal } from './harness.js';
+import { makeMp3, makeJpeg } from './fixtures.js';
 
-/** Redirects the Telegram download path to an in-memory fixture. */
-function stubTelegram(bytes, { failDownload = false } = {}) {
-  const original = globalThis.fetch;
-  globalThis.fetch = async (url) => {
-    const u = String(url);
-    if (u.includes('/getFile')) {
-      return new Response(JSON.stringify({ ok: true, result: { file_path: 'voice/file.mp3', file_size: bytes.length } }), {
-        headers: { 'content-type': 'application/json' },
-      });
-    }
-    if (u.includes('/file/bot')) {
-      if (failDownload) return new Response('nope', { status: 500 });
-      return new Response(bytes, { headers: { 'content-length': String(bytes.length) } });
-    }
-    return original(url);
-  };
-  return () => {
-    globalThis.fetch = original;
-  };
-}
+let chatSeq = 2000;
 
 async function seedTrack(env, { duration = 180 } = {}) {
   const id = crypto.randomUUID();
   const sourceId = crypto.randomUUID();
-  await env.DB.prepare('INSERT INTO sources (id, chat_id, title) VALUES (?, ?, ?)').bind(sourceId, '-100', 'Chan').run();
+  const chatId = String(-(chatSeq++));
+  await env.DB.prepare('INSERT INTO sources (id, chat_id, title) VALUES (?, ?, ?)').bind(sourceId, chatId, 'Chan').run();
   await env.DB.prepare(
     `INSERT INTO tracks (id, source_id, source_sequence, telegram_chat_id, telegram_message_id, status, source_metadata, duration_seconds)
-     VALUES (?, ?, 1, '-100', 1, 'pending', ?, ?)`
+     VALUES (?, ?, 1, ?, 1, 'pending', ?, ?)`
   )
     .bind(
       id,
       sourceId,
+      chatId,
       JSON.stringify({ fileId: 'f1', filename: 'Aurora - Night Signal.mp3', durationSeconds: duration }),
       duration
     )
@@ -44,30 +27,50 @@ async function seedTrack(env, { duration = 180 } = {}) {
   return id;
 }
 
-test('full import publishes a ready track with R2 audio', async () => {
+/** Runs one import against the Dropbox stub; returns the result and the fake store. */
+async function runImport(env, trackId, bytes, ext, stubOpts = {}) {
+  await seedDropboxAccount(env.DB);
+  const store = new Map();
+  const stub = stubExternal({ telegramBytes: bytes, dropboxStore: store, ...stubOpts });
+  try {
+    const result = await importTrack(env, trackId, { ext });
+    return { result, store, stub };
+  } finally {
+    stub.restore();
+  }
+}
+
+test('full import publishes a ready track with Dropbox audio and cover', async () => {
   const env = fakeEnv();
   const trackId = await seedTrack(env);
-  const restore = stubTelegram(makeMp3({ seconds: 200, id3: { title: 'Night Signal', artist: 'Aurora' } }));
-  try {
-    const result = await importTrack(env, trackId, { ext: 'mp3' });
-    assert.equal(result.status, 'ready');
-    const row = await env.DB.prepare('SELECT * FROM tracks WHERE id = ?').bind(trackId).first();
-    assert.equal(row.title, 'Night Signal');
-    assert.equal(row.artist, 'Aurora');
-    assert.equal(row.year, null, 'year must stay null rather than being invented');
-    assert.ok(row.audio_key);
-    assert.ok(env.MEDIA.store.has(row.audio_key));
-    const manifest = await env.DB.prepare(`SELECT id FROM tracks WHERE status='ready'`).all();
-    assert.equal(manifest.results.length, 1);
-  } finally {
-    restore();
-  }
+  const bytes = makeMp3({ seconds: 200, id3: { title: 'Night Signal', artist: 'Aurora', cover: makeJpeg() } });
+  const { result, store } = await runImport(env, trackId, bytes, 'mp3');
+  assert.equal(result.status, 'ready');
+  const row = await env.DB.prepare('SELECT * FROM tracks WHERE id = ?').bind(trackId).first();
+  assert.equal(row.title, 'Night Signal');
+  assert.equal(row.artist, 'Aurora');
+  assert.equal(row.year, null, 'year must stay null rather than being invented');
+  assert.equal(row.dropbox_path, `/SONORA/audio/${trackId}/original.mp3`);
+  assert.equal(row.dropbox_cover_path, `/SONORA/covers/${trackId}/cover.jpg`);
+  assert.ok(store.has(row.dropbox_path), 'audio must be in Dropbox');
+  assert.ok(store.has(row.dropbox_cover_path), 'cover must be in Dropbox');
+  const storage = await env.DB.prepare('SELECT * FROM track_storage WHERE track_id = ? ORDER BY object_type').bind(trackId).all();
+  assert.deepEqual(
+    storage.results.map((r) => [r.provider, r.object_type, r.state]),
+    [
+      ['dropbox', 'audio', 'stored'],
+      ['dropbox', 'cover', 'stored'],
+    ]
+  );
+  const manifest = await env.DB.prepare(`SELECT id FROM tracks WHERE status='ready'`).all();
+  assert.equal(manifest.results.length, 1);
 });
 
 test('a download failure leaves the track unpublished and retryable', async () => {
   const env = fakeEnv();
   const trackId = await seedTrack(env);
-  const restore = stubTelegram(makeMp3({ seconds: 200 }), { failDownload: true });
+  await seedDropboxAccount(env.DB);
+  const stub = stubExternal({ telegramBytes: makeMp3({ seconds: 200 }), telegramFailDownload: true });
   try {
     await assert.rejects(() => importTrack(env, trackId, { ext: 'mp3' }));
     const row = await env.DB.prepare('SELECT status FROM tracks WHERE id = ?').bind(trackId).first();
@@ -75,23 +78,45 @@ test('a download failure leaves the track unpublished and retryable', async () =
     const errors = await env.DB.prepare('SELECT COUNT(*) AS n FROM error_log').first();
     assert.ok(errors.n >= 1);
   } finally {
-    restore();
+    stub.restore();
+  }
+});
+
+test('a Dropbox upload failure fails closed: never published with a missing file', async () => {
+  const env = fakeEnv();
+  const trackId = await seedTrack(env);
+  await assert.rejects(() =>
+    runImport(env, trackId, makeMp3({ seconds: 200, id3: { title: 'T', artist: 'A' } }), 'mp3', { failDropboxUpload: true })
+  );
+  const row = await env.DB.prepare('SELECT * FROM tracks WHERE id = ?').bind(trackId).first();
+  assert.equal(row.status, 'failed', 'a failed upload must not leave the track publishable');
+  assert.match(row.error, /Dropbox upload failed/);
+  const storage = await env.DB.prepare('SELECT state FROM track_storage WHERE track_id = ?').bind(trackId).first();
+  assert.equal(storage.state, 'failed');
+});
+
+test('no configured Dropbox account fails closed instead of publishing', async () => {
+  const env = fakeEnv();
+  const trackId = await seedTrack(env);
+  const stub = stubExternal({ telegramBytes: makeMp3({ seconds: 200, id3: { title: 'T', artist: 'A' } }) });
+  try {
+    await assert.rejects(() => importTrack(env, trackId, { ext: 'mp3' }));
+    const row = await env.DB.prepare('SELECT status FROM tracks WHERE id = ?').bind(trackId).first();
+    assert.equal(row.status, 'failed');
+  } finally {
+    stub.restore();
   }
 });
 
 test('unknown duration is never published as zero', async () => {
   const env = fakeEnv();
   const trackId = await seedTrack(env, { duration: null });
-  const restore = stubTelegram(new Uint8Array(1000).fill(1)); // unparseable audio
-  try {
-    const result = await importTrack(env, trackId, { ext: 'bin' });
-    assert.equal(result.status, 'needs_review');
-    const row = await env.DB.prepare('SELECT duration_seconds, error FROM tracks WHERE id = ?').bind(trackId).first();
-    assert.equal(row.duration_seconds, null);
-    assert.match(row.error, /duration_unknown/);
-  } finally {
-    restore();
-  }
+  const { result } = await runImport(env, trackId, new Uint8Array(1000).fill(1), 'bin');
+  assert.equal(result.status, 'needs_review');
+  const row = await env.DB.prepare('SELECT duration_seconds, error, dropbox_path FROM tracks WHERE id = ?').bind(trackId).first();
+  assert.equal(row.duration_seconds, null);
+  assert.match(row.error, /duration_unknown/);
+  assert.ok(row.dropbox_path, 'the file is stored even when metadata is incomplete');
 });
 
 test('embedded synchronized lyrics skip transcription', async () => {
@@ -112,98 +137,104 @@ test('embedded synchronized lyrics skip transcription', async () => {
     seconds: 200,
     id3: { title: 'T', artist: 'A', synced: true, syncedMs: [[0, 'یک'], [5000, 'دو']] },
   });
-  const restore = stubTelegram(bytes);
-  try {
-    await importTrack(env, trackId, { ext: 'mp3' });
-    assert.equal(transcribed, false, 'Whisper must not run when SYLT exists');
-    const lyrics = await env.DB.prepare('SELECT source, format, segments FROM lyrics WHERE track_id = ?').bind(trackId).first();
-    assert.equal(lyrics.source, 'embedded');
-    assert.equal(lyrics.format, 'line');
-    const segments = JSON.parse(lyrics.segments);
-    assert.equal(segments[1].start, 5);
-  } finally {
-    restore();
-  }
+  const { result } = await runImport(env, trackId, bytes, 'mp3');
+  assert.equal(result.status, 'ready');
+  assert.equal(transcribed, false, 'Whisper must not run when SYLT exists');
+  const lyrics = await env.DB.prepare('SELECT source, format, segments FROM lyrics WHERE track_id = ?').bind(trackId).first();
+  assert.equal(lyrics.source, 'embedded');
+  assert.equal(lyrics.format, 'line');
+  const segments = JSON.parse(lyrics.segments);
+  assert.equal(segments[1].start, 5);
 });
 
 test('plain embedded lyrics are stored as plain, never as synchronized', async () => {
   const env = fakeEnv({ AI: { async run() { throw new Error('must not be called'); } } });
   const trackId = await seedTrack(env);
   const bytes = makeMp3({ seconds: 200, id3: { title: 'T', artist: 'A', plain: 'یک\nدو' } });
-  const restore = stubTelegram(bytes);
-  try {
-    await importTrack(env, trackId, { ext: 'mp3' });
-    const lyrics = await env.DB.prepare('SELECT source, format, segments FROM lyrics WHERE track_id = ?').bind(trackId).first();
-    assert.equal(lyrics.format, 'plain');
-    assert.equal(lyrics.segments, null);
-  } finally {
-    restore();
-  }
+  await runImport(env, trackId, bytes, 'mp3');
+  const lyrics = await env.DB.prepare('SELECT source, format, segments FROM lyrics WHERE track_id = ?').bind(trackId).first();
+  assert.equal(lyrics.format, 'plain');
+  assert.equal(lyrics.segments, null);
 });
 
 test('missing lyrics trigger the transcription path', async () => {
   const env = fakeEnv({ AI: fakeAi() });
   const trackId = await seedTrack(env);
-  const restore = stubTelegram(makeMp3({ seconds: 200, id3: { title: 'T', artist: 'A' } }));
-  try {
-    await importTrack(env, trackId, { ext: 'mp3' });
-    const lyrics = await env.DB.prepare('SELECT source, model FROM lyrics WHERE track_id = ?').bind(trackId).first();
-    assert.equal(lyrics.source, 'generated');
-    assert.match(lyrics.model, /cloudflare/);
-  } finally {
-    restore();
-  }
+  await runImport(env, trackId, makeMp3({ seconds: 200, id3: { title: 'T', artist: 'A' } }), 'mp3');
+  const lyrics = await env.DB.prepare('SELECT source, model FROM lyrics WHERE track_id = ?').bind(trackId).first();
+  assert.equal(lyrics.source, 'generated');
+  assert.match(lyrics.model, /cloudflare/);
 });
 
-test('deletion removes the manifest entry, then cleans storage', async () => {
+test('deletion removes the manifest entry, then cleans Dropbox storage', async () => {
   const env = fakeEnv();
   const trackId = await seedTrack(env);
-  const restore = stubTelegram(makeMp3({ seconds: 200, id3: { title: 'T', artist: 'A', cover: new Uint8Array(300).fill(9) } }));
-  try {
-    await importTrack(env, trackId, { ext: 'mp3' });
-  } finally {
-    restore();
-  }
-  const before = await env.DB.prepare('SELECT audio_key, cover_key FROM tracks WHERE id = ?').bind(trackId).first();
-  assert.ok(env.MEDIA.store.has(before.audio_key));
+  const bytes = makeMp3({ seconds: 200, id3: { title: 'T', artist: 'A', cover: makeJpeg() } });
+  const { store } = await runImport(env, trackId, bytes, 'mp3');
+  const before = await env.DB.prepare('SELECT dropbox_path, dropbox_cover_path FROM tracks WHERE id = ?').bind(trackId).first();
+  assert.ok(store.has(before.dropbox_path));
 
   await markDeleted(env, trackId);
-  const lyricsRow = await env.DB.prepare('SELECT status FROM tracks WHERE id = ?').bind(trackId).first();
-  assert.equal(lyricsRow.status, 'deleting');
+  const deleting = await env.DB.prepare('SELECT status FROM tracks WHERE id = ?').bind(trackId).first();
+  assert.equal(deleting.status, 'deleting');
 
-  const result = await cleanupTrack(env, trackId);
-  assert.equal(result.ok, true);
-  assert.equal(env.MEDIA.store.has(before.audio_key), false);
-  assert.equal(env.MEDIA.store.has(before.cover_key), false);
+  // The stub must stay active while cleanup talks to Dropbox.
+  const stub = stubExternal({ dropboxStore: store });
+  try {
+    const result = await cleanupTrack(env, trackId);
+    assert.equal(result.ok, true);
+  } finally {
+    stub.restore();
+  }
+  assert.equal(store.has(before.dropbox_path), false);
+  assert.equal(store.has(before.dropbox_cover_path), false);
   const after = await env.DB.prepare('SELECT status FROM tracks WHERE id = ?').bind(trackId).first();
   assert.equal(after.status, 'deleted');
 });
 
-test('shared artwork survives until no track references it', async () => {
+test("deleting one track keeps another track's own cover", async () => {
   const env = fakeEnv();
-  const shared = 'covers/shared.jpg';
-  await env.MEDIA.put(shared, new Uint8Array([1, 2, 3]));
-  const a = crypto.randomUUID();
-  const b = crypto.randomUUID();
-  await env.DB.prepare(`INSERT INTO tracks (id, title, status, cover_key) VALUES (?, 'A', 'ready', ?)`).bind(a, shared).run();
-  await env.DB.prepare(`INSERT INTO tracks (id, title, status, cover_key) VALUES (?, 'B', 'ready', ?)`).bind(b, shared).run();
+  const a = await seedTrack(env);
+  const b = await seedTrack(env);
+  const bytes = makeMp3({ seconds: 200, id3: { title: 'T', artist: 'A', cover: makeJpeg() } });
+  await runImport(env, a, bytes, 'mp3');
+  const second = await runImport(env, b, bytes, 'mp3');
+  const store = second.store;
+  const coverA = await env.DB.prepare('SELECT dropbox_cover_path FROM tracks WHERE id = ?').bind(a).first();
+  const coverB = await env.DB.prepare('SELECT dropbox_cover_path FROM tracks WHERE id = ?').bind(b).first();
+  assert.notEqual(coverA.dropbox_cover_path, coverB.dropbox_cover_path, 'covers are per-track paths');
 
   await markDeleted(env, a);
-  await cleanupTrack(env, a);
-  assert.equal(env.MEDIA.store.has(shared), true, 'artwork still referenced by track B');
-
-  await markDeleted(env, b);
-  await cleanupTrack(env, b);
-  assert.equal(env.MEDIA.store.has(shared), false, 'last reference removed the object');
+  const stub = stubExternal({ dropboxStore: store });
+  try {
+    assert.equal((await cleanupTrack(env, a)).ok, true);
+  } finally {
+    stub.restore();
+  }
+  assert.equal(store.has(coverA.dropbox_cover_path), false);
+  assert.equal(store.has(coverB.dropbox_cover_path), true, "the other track's cover survives");
 });
 
 test('failed cleanup stays visible and retryable', async () => {
-  const env = fakeEnv({ MEDIA: { async delete() { throw new Error('r2 down'); }, async put() {}, async get() {}, async head() { return null; } } });
+  const env = fakeEnv();
+  const accountId = await seedDropboxAccount(env.DB);
   const id = crypto.randomUUID();
-  await env.DB.prepare(`INSERT INTO tracks (id, title, status, audio_key) VALUES (?, 'X', 'ready', 'audio/x.mp3')`).bind(id).run();
+  const audioPath = `/SONORA/audio/${id}/original.mp3`;
+  const store = new Map([[audioPath, { bytes: new Uint8Array([1]) }]]);
+  await env.DB.prepare(
+    `INSERT INTO tracks (id, title, status, dropbox_account_id, dropbox_path) VALUES (?, 'X', 'ready', ?, ?)`
+  ).bind(id, accountId, audioPath).run();
+  await env.DB.prepare(
+    `INSERT INTO track_storage (track_id, provider, object_key, object_type, dropbox_account_id, state, idempotency_key) VALUES (?, 'dropbox', ?, 'audio', ?, 'stored', ?)`
+  ).bind(id, audioPath, accountId, `${id}:dropbox:${audioPath}`).run();
   await markDeleted(env, id);
-  const result = await cleanupTrack(env, id);
-  assert.equal(result.ok, false);
+  const stub = stubExternal({ dropboxStore: store, failDropboxDelete: true });
+  try {
+    const result = await cleanupTrack(env, id);
+    assert.equal(result.ok, false);
+  } finally {
+    stub.restore();
+  }
   const row = await env.DB.prepare('SELECT status, error FROM tracks WHERE id = ?').bind(id).first();
   assert.equal(row.status, 'deleting');
   assert.match(row.error, /cleanup_failed/);

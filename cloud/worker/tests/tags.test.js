@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { readId3, normalizeText, parseFilename } from '../src/services/tags.js';
-import { buildId3 } from './fixtures.js';
+import { readId3, normalizeText, parseFilename, validateArtwork } from '../src/services/tags.js';
+import { buildId3, makeJpeg } from './fixtures.js';
 
 test('reads UTF-8 tags including Persian', () => {
   const bytes = buildId3({ title: 'آهنگ شب', artist: 'خواننده', album: 'آلبوم', year: 2021 });
@@ -19,11 +19,20 @@ test('absent tags stay absent instead of being invented', () => {
 });
 
 test('extracts embedded APIC artwork', () => {
-  const cover = new Uint8Array(200).fill(7);
+  const cover = makeJpeg(4, 3);
   const { cover: found } = readId3(buildId3({ title: 't', cover }));
   assert.ok(found);
   assert.equal(found.mime, 'image/jpeg');
   assert.equal(found.data.length, cover.length);
+  assert.equal(found.width, 4);
+  assert.equal(found.height, 3);
+});
+
+test('APIC artwork with invalid image bytes is dropped, tags preserved', () => {
+  const { tags, cover } = readId3(buildId3({ title: 't', cover: new Uint8Array(200).fill(7) }));
+  assert.equal(tags.title, 't');
+  assert.equal(cover, null);
+  assert.equal(validateArtwork(new Uint8Array(200).fill(7), 'image/jpeg'), null);
 });
 
 test('SYLT yields line-level synchronization', () => {

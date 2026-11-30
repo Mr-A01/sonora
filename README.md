@@ -34,7 +34,14 @@ audio from Telegram and publishes a live catalog.
   `window.SONORA_API` is set; otherwise it uses the static, empty
   `audio/manifest.json`.
 - **Telegram intake** — a webhook queues jobs; messages carry IDs only, never audio.
-- **Pipeline** — download → duration probe → tags → R2 → Dropbox archive →
+- **Owner drafts (Telegram DM)** — audio sent by an allowlisted owner in a
+  private chat becomes a draft: a preview with per-field provenance
+  (extracted / filename-derived / user-confirmed) and Approve / Edit /
+  Discard buttons. Nothing auto-publishes; approval is always explicit.
+  Files over ~20 MB cannot be delivered by the Bot API and are refused
+  honestly. See [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) §4 and
+  [`docs/OPERATIONS.md`](docs/OPERATIONS.md) §6.
+- **Pipeline** — download → duration probe → tags → Dropbox storage →
   lyrics → publish, with durable state at each stage.
 - **Lyrics** — embedded SYLT/USLT honored; otherwise Workers AI Whisper plus a
   conservative Qwen cleanup that keeps original timings.

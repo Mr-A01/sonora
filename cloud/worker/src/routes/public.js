@@ -1,28 +1,35 @@
 /**
  * Public API. Only 'ready', non-deleted tracks leave this module.
+ * file/cover URLs point at the Worker media endpoints; the browser never
+ * sees a storage URL, token, or signed link.
  */
 import { json, fail } from '../lib/http.js';
 import { secondsToDisplay } from '../lib/ids.js';
 
 export function toManifestTrack(track, env) {
+  // The player runs on GitHub Pages, so media URLs need the Worker origin.
+  // PUBLIC_WORKER_URL is only an origin prefix: the path is always the
+  // Worker media endpoint, never a storage URL.
+  const base = String(env?.PUBLIC_WORKER_URL || '').replace(/\/$/, '');
+  const prefix = base || '';
   return {
     id: track.id,
-    file: `${env.MEDIA_BASE_URL || '/media'}/${track.audio_key}`,
+    file: `${prefix}/api/media/${track.id}`,
     title: track.title || track.id,
     artist: track.artist || 'Unknown Artist',
     album: track.album || 'Singles',
     year: track.year ?? null,
     genre: track.genre || null,
     duration: secondsToDisplay(track.duration_seconds),
-    cover: track.cover_key ? `${env.MEDIA_BASE_URL || '/media'}/${track.cover_key}` : null,
+    cover: track.dropbox_cover_path ? `${prefix}/api/media/${track.id}/cover` : null,
   };
 }
 
 export async function getManifest(env) {
   const { results } = await env.DB.prepare(
-    `SELECT id, title, artist, album, year, genre, duration_seconds, cover_key, audio_key, ready_at
+    `SELECT id, title, artist, album, year, genre, duration_seconds, dropbox_cover_path, ready_at
      FROM tracks
-     WHERE status = 'ready' AND deleted_at IS NULL AND audio_key IS NOT NULL
+     WHERE status = 'ready' AND deleted_at IS NULL AND dropbox_path IS NOT NULL
      ORDER BY ready_at DESC, id DESC
      LIMIT 2000`
   ).all();

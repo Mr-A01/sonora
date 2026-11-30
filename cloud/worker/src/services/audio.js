@@ -1,9 +1,11 @@
 /**
  * Bounded audio probing with no native dependencies (Workers cannot run ffmpeg).
- * Implemented duration parsing: MP3 (ID3v2 offset + MPEG frame walk) and FLAC
- * (STREAMINFO). Every other container returns null. Unknown is a real result:
+ * Duration parsing: MP3 (ID3v2 offset + MPEG frame walk), FLAC (STREAMINFO),
+ * M4A (mvhd), OGG/Opus (last-page granule position), WAV (data size / byte
+ * rate). Every other container returns null. Unknown is a real result:
  * callers must not treat it as zero.
  */
+import { readMp4, readOgg, readWav } from './tags.js';
 export const PREVIEW_MAX_SECONDS = 30;
 
 const MP3_BITRATES = {
@@ -119,7 +121,10 @@ export function probeDuration(bytes, ext) {
   if (!bytes || bytes.length < 32) return null;
   if (ext === 'mp3') return mp3DurationSeconds(bytes);
   if (ext === 'flac') return flacDurationSeconds(bytes);
-  return null; // m4a/ogg/opus/wav need container-specific parsing; never guessed
+  if (ext === 'm4a') return readMp4(bytes).durationSeconds;
+  if (ext === 'ogg' || ext === 'opus') return readOgg(bytes).durationSeconds;
+  if (ext === 'wav') return readWav(bytes).durationSeconds;
+  return null; // bin and anything unidentified are never guessed
 }
 
 export function isPreview(durationSeconds, threshold = PREVIEW_MAX_SECONDS) {

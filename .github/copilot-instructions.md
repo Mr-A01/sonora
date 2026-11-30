@@ -17,8 +17,8 @@ Details: [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md),
 Invariants that must not be weakened:
 
 - Queue messages carry `{ jobId, trackId }` only — never audio.
-- D1 is authoritative; publishing requires `status='ready'`, R2 `stored`, title,
-  artist, and a non-null duration. Unknown duration is `NULL`, never `0`.
+- D1 is authoritative; publishing requires `status='ready'`, Dropbox audio
+  `stored`, title, artist, and a non-null duration. Unknown duration is `NULL`, never `0`.
 - Deletion sets `status='deleting'` before any provider cleanup.
 - Lyrics timing is immutable; `manual_override = 1` blocks automated writes.
 - Provider calls happen only inside the Worker. Tests and builds must stay

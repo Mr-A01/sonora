@@ -1,6 +1,6 @@
 /** Deletion: remove from the public catalog immediately, clean up in the background. */
 import { nowIso } from '../lib/ids.js';
-import { deleteR2, deleteR2IfUnreferenced } from '../services/storage.js';
+import { storedObjectsForTrack, markObjectDeleted } from '../services/storage.js';
 import { deleteFile } from '../services/dropbox.js';
 
 async function logError(db, { category, trackId, message }) {
@@ -20,59 +20,54 @@ export async function markDeleted(env, trackId) {
   return Boolean(row);
 }
 
+/**
+ * Delete every stored Dropbox object for the track (audio + cover, each at
+ * its own per-track path, so no shared-object reference counting is needed).
+ * An object whose account is missing or disconnected is left in Dropbox:
+ * disconnecting an account must not delete its files, and a revoked token
+ * cannot delete them anyway. That case is logged, not treated as a failure.
+ */
 export async function cleanupTrack(env, trackId) {
   const db = env.DB;
   const track = await db.prepare('SELECT * FROM tracks WHERE id = ?').bind(trackId).first();
   if (!track) return { ok: true, skipped: 'missing' };
 
   const failures = [];
+  const deletedPaths = new Set();
 
-  if (track.audio_key) {
+  async function deletePath(accountId, path, label) {
+    if (!path || deletedPaths.has(path)) return;
+    deletedPaths.add(path);
+    const account = accountId
+      ? await db.prepare('SELECT * FROM dropbox_accounts WHERE id = ?').bind(accountId).first()
+      : null;
+    if (!account || !account.enabled) {
+      await logError(db, {
+        category: 'dropbox_delete_skipped',
+        trackId,
+        message: `storage account ${accountId || 'none'} is missing or disconnected; Dropbox file left in place: ${path}`,
+      });
+      await markObjectDeleted(db, { trackId, objectKey: path });
+      return;
+    }
     try {
-      await deleteR2(env, track.audio_key);
-      await db
-        .prepare(`UPDATE track_storage SET state='deleted', updated_at=? WHERE track_id=? AND provider='r2' AND object_key=?`)
-        .bind(nowIso(), trackId, track.audio_key)
-        .run();
+      await deleteFile(db, env, account, path);
+      await markObjectDeleted(db, { trackId, objectKey: path });
     } catch (err) {
-      failures.push(`r2 audio: ${err.message}`);
-      await logError(db, { category: 'r2_delete', trackId, message: err.message });
+      failures.push(`dropbox ${label}: ${err.message}`);
+      await logError(db, { category: 'dropbox_delete', trackId, message: err.message });
     }
   }
 
-  if (track.cover_key) {
-    try {
-      const result = await deleteR2IfUnreferenced(db, env, track.cover_key, trackId);
-      if (result.deleted) {
-        await db
-          .prepare(`UPDATE track_storage SET state='deleted', updated_at=? WHERE track_id=? AND provider='r2' AND object_key=?`)
-          .bind(nowIso(), trackId, track.cover_key)
-          .run();
-      }
-    } catch (err) {
-      failures.push(`r2 cover: ${err.message}`);
-      await logError(db, { category: 'r2_delete', trackId, message: err.message });
-    }
+  const objects = await storedObjectsForTrack(db, trackId);
+  for (const obj of objects) {
+    if (obj.state !== 'stored') continue;
+    await deletePath(obj.dropbox_account_id, obj.object_key, obj.object_type);
   }
 
-  if (track.dropbox_path && track.dropbox_account_id) {
-    const account = await db
-      .prepare('SELECT * FROM dropbox_accounts WHERE id = ?')
-      .bind(track.dropbox_account_id)
-      .first();
-    if (account) {
-      try {
-        await deleteFile(db, env, account, track.dropbox_path);
-        await db
-          .prepare(`UPDATE track_storage SET state='deleted', updated_at=? WHERE track_id=? AND provider='dropbox' AND object_key=?`)
-          .bind(nowIso(), trackId, track.dropbox_path)
-          .run();
-      } catch (err) {
-        failures.push(`dropbox: ${err.message}`);
-        await logError(db, { category: 'dropbox_delete', trackId, message: err.message });
-      }
-    }
-  }
+  // Fallback for paths recorded only on the track row (no pool row).
+  await deletePath(track.dropbox_account_id, track.dropbox_path, 'audio');
+  await deletePath(track.dropbox_cover_account_id, track.dropbox_cover_path, 'cover');
 
   if (failures.length) {
     await db

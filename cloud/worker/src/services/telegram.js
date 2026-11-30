@@ -53,11 +53,34 @@ export const telegram = {
   getChat: (env, chatId) => call(env, 'getChat', { chat_id: chatId }),
   getChatMember: (env, chatId, userId) => call(env, 'getChatMember', { chat_id: chatId, user_id: userId }),
   getWebhookInfo: (env) => call(env, 'getWebhookInfo'),
+  /**
+   * Owner-facing messages for the draft workflow. Callers must treat these
+   * as best-effort: a failed send never fails the webhook or a queue job.
+   * No token or update payload is ever logged by these helpers.
+   */
+  sendMessage: (env, chatId, text, { replyMarkup = null } = {}) =>
+    call(env, 'sendMessage', {
+      chat_id: chatId,
+      text,
+      ...(replyMarkup ? { reply_markup: replyMarkup } : {}),
+    }),
+  editMessageText: (env, chatId, messageId, text, { replyMarkup = null } = {}) =>
+    call(env, 'editMessageText', {
+      chat_id: chatId,
+      message_id: messageId,
+      text,
+      ...(replyMarkup ? { reply_markup: replyMarkup } : {}),
+    }),
+  answerCallbackQuery: (env, callbackQueryId, text = null) =>
+    call(env, 'answerCallbackQuery', {
+      callback_query_id: callbackQueryId,
+      ...(text ? { text } : {}),
+    }),
   setWebhook: (env, url, secret) =>
     call(env, 'setWebhook', {
       url,
       secret_token: secret,
-      allowed_updates: ['message', 'channel_post'],
+      allowed_updates: ['message', 'channel_post', 'callback_query'],
       drop_pending_updates: false,
     }),
   deleteWebhook: (env) => call(env, 'deleteWebhook', { drop_pending_updates: false }),
