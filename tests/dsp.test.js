@@ -170,3 +170,19 @@ test('graph order invariant matches the documented pipeline', () => {
     'width', 'balance', 'spatial', 'ambience', 'reverb', 'limiter',
     'master', 'analyser', 'destination']);
 });
+
+test('visualizer frame decision: animate only while playing and visible', () => {
+  const d = DSP.vizFrameDecision;
+  assert.equal(d({ playing: true, reducedMotion: false, hidden: false, drawn: false }), 'animate');
+  assert.equal(d({ playing: true, reducedMotion: false, hidden: false, drawn: true }), 'animate');
+  // Paused: one static frame if nothing drawn yet, then stop (last frame preserved).
+  assert.equal(d({ playing: false, reducedMotion: false, hidden: false, drawn: false }), 'static');
+  assert.equal(d({ playing: false, reducedMotion: false, hidden: false, drawn: true }), 'stop');
+  // Reduced motion: same static-once/stop rule, even while playing.
+  assert.equal(d({ playing: true, reducedMotion: true, hidden: false, drawn: false }), 'static');
+  assert.equal(d({ playing: true, reducedMotion: true, hidden: false, drawn: true }), 'stop');
+  // Hidden tab: never render, regardless of playback state.
+  assert.equal(d({ playing: true, reducedMotion: false, hidden: true, drawn: false }), 'stop');
+  assert.equal(d({ playing: false, reducedMotion: true, hidden: true, drawn: false }), 'stop');
+  assert.equal(d({}), 'static', 'missing flags default to paused, not animating');
+});

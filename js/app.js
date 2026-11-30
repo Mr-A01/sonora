@@ -1041,7 +1041,7 @@ function ptabHTML(){
  var a=artist(nowTrack().al.a);
  return '<div class="mn" style="margin-bottom:10px">CREDITS</div>'+[['Written by',a.name],['Produced by',a.name+' & J. Ribeiro'],['Performed by',a.name],['Publisher','Sonora Publishing'],['Label','Sonora Records'],['Copyright','℗ & © 2026 Sonora Records — fictional demo'],['Devices','This browser · Living-room speaker (demo)']].map(function(c){return '<div style="display:flex;justify-content:space-between;gap:14px;padding:10px 0;border-top:1px solid var(--line);font-size:13px"><span style="color:var(--mut)">'+c[0]+'</span><span style="text-align:right">'+c[1]+'</span></div>';}).join('');
 }
-function closePlayer(){$('#player').classList.remove('open');cancelAnimationFrame(waveRaf);}
+function closePlayer(){$('#player').classList.remove('open');cancelAnimationFrame(waveRaf);waveRaf=0;}
 function startWave(){
  cancelAnimationFrame(waveRaf);
  var cv=$('#wave');if(!cv)return;
@@ -1056,18 +1056,18 @@ function startWave(){
    return true;
  }
  function draw(now){
-  if(!sizeCanvas()){waveRaf=requestAnimationFrame(draw);return;}
-  if(document.hidden){waveRaf=0;return;}
+  var decision=(window.SonoraDSP&&SonoraDSP.vizFrameDecision)?SonoraDSP.vizFrameDecision({playing:!!S.playing.on,reducedMotion:!!RM,hidden:!!document.hidden,drawn:frameNo>0}):(document.hidden?'stop':(!S.playing.on?'static':'animate'));
+  if(!sizeCanvas()){waveRaf=decision==='animate'?requestAnimationFrame(draw):0;return;}
+  if(decision==='stop'){waveRaf=0;return;}
   var ctx2=cv.getContext('2d');var w=cv.width/dpr,h=56;
   ctx2.setTransform(dpr,0,0,dpr,0,0);
   ctx2.clearRect(0,0,w,h);
   var nt=nowTrack();var prog=nt?S.playing.t/durS(nt.d):0;
   var acc=getComputedStyle(document.documentElement).getPropertyValue('--acc').trim()||'#D9A441';
   var v=viz();
-  /* Reduced motion: one static frame, no loop. */
-  if(RM){drawStatic(ctx2,w,h,acc);return;}
-  /* Paused with no live analyser: one static frame, resume on play. */
-  if(!S.playing.on&&!(window.EQ&&EQ.analyser)){drawStatic(ctx2,w,h,acc);return;}
+  /* Static: one frame, no loop. The last animated frame stays on
+     the canvas when playback pauses after at least one frame. */
+  if(decision==='static'){drawStatic(ctx2,w,h,acc);waveRaf=0;return;}
   if(!analyser&&window.EQ&&EQ.analyser){try{analyser=EQ.analyser;adata=new Uint8Array(analyser.frequencyBinCount);fdata=new Uint8Array(analyser.frequencyBinCount);}catch(e){analyser=null;}}
   frameNo++;
   var skip=(v.quality==='low'&&frameNo%2===0);
@@ -1135,9 +1135,12 @@ function startWave(){
  waveRaf=requestAnimationFrame(draw);
 }
 document.addEventListener('visibilitychange',function(){
-  if(!document.hidden&&$('#player').classList.contains('open')&&!waveRaf)startWave();
+  if(!document.hidden&&S.playing.on&&$('#player').classList.contains('open')&&!waveRaf)startWave();
 });
 audioEl.addEventListener('play',function(){if($('#player').classList.contains('open')&&!waveRaf)startWave();});
+/* Pausing stops the loop at once: the last drawn frame stays on
+   the canvas. The play listener above restarts the single loop. */
+audioEl.addEventListener('pause',function(){cancelAnimationFrame(waveRaf);waveRaf=0;});
 /* SEARCH */
 function openSearch(){
  var ov=$('#searchOv');ov.classList.add('open');

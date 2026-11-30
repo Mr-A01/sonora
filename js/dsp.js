@@ -145,6 +145,19 @@
   }
   function clampRate(rate) { return clamp(rate, 0.5, 2.0); }
 
+  /* Visualizer frame decision (pure, DOM-free): one decision per
+     frame so the loop never spins while paused, hidden, or under
+     reduced motion. 'animate' keeps the rAF loop alive; 'static'
+     draws exactly one frame and stops; 'stop' draws nothing and
+     stops, leaving the last drawn frame on the canvas. A frame
+     already drawn (drawn=true) is preserved when playback pauses. */
+  function vizFrameDecision(o) {
+    o = o || {};
+    if (o.hidden) return 'stop';
+    if (o.reducedMotion || !o.playing) return o.drawn ? 'stop' : 'static';
+    return 'animate';
+  }
+
   /* ---- Settings schema: allow-list validation ---- */
   var RANGES = {
     bandGain: [-15, 15], bandFreq: [20, 20000], bandQ: [0.3, 8],
@@ -308,6 +321,7 @@
     materialFactor: materialFactor, irCacheKey: irCacheKey,
     makeImpulseData: makeImpulseData,
     detectPitchSupport: detectPitchSupport, clampRate: clampRate,
+    vizFrameDecision: vizFrameDecision,
     DEFAULTS: DEFAULTS, RANGES: RANGES, MAX_PROFILE_BYTES: MAX_PROFILE_BYTES,
     sanitizeSettings: sanitizeSettings, validateProfile: validateProfile,
     createUrlRegistry: createUrlRegistry, GRAPH_ORDER: GRAPH_ORDER

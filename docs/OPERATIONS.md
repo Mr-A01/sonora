@@ -291,9 +291,16 @@ npx wrangler d1 execute sonora-cloud --remote \
 
 Status: scaffolding was added but **no AppImage was built** in the
 environment where this change was made (no `cargo`/Rust toolchain, no
-Tauri CLI run). Do not claim a release artifact, size, or compatibility
-result until a real build has run. The procedure below is the intended
-one; verify each step on the build machine.
+Tauri CLI run). Re-verified during the hardening review: `cargo` and
+`rustc` are both `command not found`, and `pkg-config` reports
+`webkit2gtk-4.1` and `gtk+-3.0` as not found, so `cargo tauri build`
+cannot run here at all. Do not claim a release artifact, size, or compatibility
+result until a real build has run. The staging script was run and
+verified in the same review: `desktop/dist/` contained exactly the 16
+player files (index, 3 CSS, 5 JS, 4 icons, manifest, `sw.js`,
+`audio/manifest.json`) and no Cloudflare Worker source or
+documentation. The procedure below is the intended one; verify each
+step on the build machine.
 
 ### 15.1 What it is
 
@@ -348,12 +355,13 @@ possible later without rework.
 ## 16. PWA deployment notes
 
 The PWA files (`manifest.webmanifest`, `sw.js`, `icons/`) deploy with
-the existing GitHub Pages setup; no workflow change was made. Verify
-after deployment: the manifest loads at
+the existing GitHub Pages setup. Only `static.yml` deploys
+automatically on pushes to `main`; `jekyll-gh-pages.yml` is
+manual-only (`workflow_dispatch`), so two independent
+`deploy-pages` jobs cannot race on the same `pages` concurrency
+group. Verify after deployment: the manifest loads at
 `https://<user>.github.io/sonora/manifest.webmanifest`, the service
 worker registers with scope `/sonora/`, and the app shell loads
-offline. If both Pages workflows are enabled in repository Settings,
-pick one (the `static.yml` upload of `.` matches the current static
-site); running both can produce competing deployments. The service
+offline. The service
 worker never caches audio or admin responses, so catalog/media
 behaviour is unchanged when it is active.

@@ -455,9 +455,16 @@ No `decodeAudioData` is used for any track.
 
 The single existing `requestAnimationFrame` loop in `startWave()` was
 extended with Spectrum, Waveform, Radial and Particles modes, quality
-(low/medium/high), DPR handling, a static frame under reduced motion,
-and no loop while hidden or paused without a live analyser. Channel
-meters are the tap in §13.1, smoothed in the engine.
+(low/medium/high), DPR handling, and a pure frame-decision helper
+(`SonoraDSP.vizFrameDecision`, tested in `tests/dsp.test.js`): while
+paused, hidden, or under reduced motion the loop draws at most one
+static frame and then stops, leaving the last drawn frame on the
+canvas; it restarts only on play or when the page becomes visible
+while playing. A `pause` listener stops the loop immediately, and
+`closePlayer()` clears the pending frame id. Channel meters are the
+tap in §13.1, smoothed in the engine. The loop itself is not executed
+in Node tests (it needs DOM/canvas/rAF); browser behaviour remains
+to be verified manually.
 
 ### 13.5 PWA
 
@@ -468,12 +475,22 @@ colours and generated PNG icons. `sw.js` caches only the app shell
 (Range/206 behaviour is preserved by pass-through), never caches admin
 responses, and uses network-first for `/api/manifest.json` with the
 static manifest as fallback. Offline, only the shell is usable; the
-cloud catalog and remote media are not claimed to be offline.
+cloud catalog and remote media are not claimed to be offline. Cache
+cleanup on activation deletes only outdated caches owned by SONORA
+(the `sonora-` prefix); unrelated caches under the same origin are
+preserved — see `tests/sw-cache.test.js`, which executes the real
+`sw.js` against a fake Cache Storage. Audio-graph behaviour (routing,
+width, dry/wet, limiter, A/B, graceful Web Audio failure) is covered
+by `tests/audio-graph.test.js` against a stubbed Web Audio
+implementation; no real AudioContext or audible playback has been
+tested.
 
-Both Pages workflows (`.github/workflows/static.yml` and
-`jekyll-gh-pages.yml`) are left untouched. Only one should be the
-active deployment in repository Settings; that choice is an operator
-decision, not a code change. `.nojekyll` already exists in the repo.
+Both Pages workflows are kept, but only `static.yml` deploys
+automatically on pushes to `main`: `jekyll-gh-pages.yml` is
+manual-only (`workflow_dispatch`), so two independent
+`deploy-pages` jobs can no longer race on the same `pages`
+concurrency group. `.nojekyll` already exists in the repo, and
+the static upload of `.` matches the current static site.
 
 ### 13.6 Desktop (Tauri 2, scaffolding only)
 

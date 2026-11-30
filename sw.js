@@ -5,7 +5,16 @@
    Media requests are explicitly passed through untouched so
    HTTP Range / partial responses keep working. */
 'use strict';
-var CACHE = 'sonora-shell-v1';
+var CACHE_PREFIX = 'sonora-';
+var CACHE = CACHE_PREFIX + 'shell-v1';
+/* Only caches SONORA owns (CACHE_PREFIX) may be cleaned up.
+   Cache Storage is shared per origin, so unrelated caches
+   must never be deleted by this worker. */
+function ownedCacheKeys(keys, current) {
+  return (keys || []).filter(function (k) {
+    return k !== current && k.indexOf(CACHE_PREFIX) === 0;
+  });
+}
 var SHELL = [
   './', './index.html', './manifest.webmanifest',
   './css/styles.css', './css/fixes.css', './css/eq.css',
@@ -19,7 +28,7 @@ self.addEventListener('install', function (event) {
 });
 self.addEventListener('activate', function (event) {
   event.waitUntil(caches.keys().then(function (keys) {
-    return Promise.all(keys.filter(function (k) { return k !== CACHE; }).map(function (k) { return caches.delete(k); }));
+    return Promise.all(ownedCacheKeys(keys, CACHE).map(function (k) { return caches.delete(k); }));
   }).then(function () { return self.clients.claim(); }));
 });
 function isMediaRequest(url) {

@@ -421,7 +421,7 @@ function restore(o) {
 }
 function setBass(patch) { if (patch && typeof patch === 'object') { if (typeof patch.gain !== 'undefined') state.bass.gain = clamp(+patch.gain || 0, -12, 18); if (typeof patch.freq !== 'undefined') state.bass.freq = clamp(+patch.freq || 80, 30, 250); if (patch.type) state.bass.type = patch.type === 'peaking' ? 'peaking' : 'lowshelf'; if (typeof patch.q !== 'undefined') state.bass.q = clamp(+patch.q || 0.7, 0.3, 4); } applyNodes(); refreshUI(); notify(); }
 function setTreble(patch) { if (patch && typeof patch === 'object') { if (typeof patch.gain !== 'undefined') state.treble.gain = clamp(+patch.gain || 0, -12, 18); if (typeof patch.freq !== 'undefined') state.treble.freq = clamp(+patch.freq || 6000, 2000, 12000); if (typeof patch.q !== 'undefined') state.treble.q = clamp(+patch.q || 0.7, 0.3, 4); } applyNodes(); refreshUI(); notify(); }
-function setWidth(v) { state.width = clamp(+v || 100, 0, 200); applyNodes(); refreshUI(); notify(); }
+function setWidth(v) { var n = Number(v); state.width = isFinite(n) ? clamp(n, 0, 200) : 100; applyNodes(); refreshUI(); notify(); }
 function setBalance(v) { state.balance = clamp(+v || 0, -100, 100); applyNodes(); refreshUI(); notify(); }
 function setRate(v) { state.rate = clamp(+v || 1, 0.5, 2); applyRate(); refreshUI(); notify(); }
 function setPreservePitch(b) { state.preservePitch = !!b; applyRate(); refreshUI(); notify(); }
