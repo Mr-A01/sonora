@@ -30,6 +30,13 @@ function isMediaRequest(url) {
 function isAdminRequest(url) {
   return url.pathname.indexOf('/admin') >= 0 || url.pathname.indexOf('/api/admin/') >= 0;
 }
+function isShellRequest(url) {
+  var base = (typeof self !== 'undefined' && self.registration && self.registration.scope) ||
+    (typeof self !== 'undefined' && self.location && self.location.href) || '/';
+  return SHELL.some(function (entry) {
+    try { return new URL(entry, base).pathname === url.pathname; } catch (e) { return false; }
+  });
+}
 self.addEventListener('fetch', function (event) {
   var req = event.request;
   if (req.method !== 'GET') return;
@@ -49,6 +56,10 @@ self.addEventListener('fetch', function (event) {
     }));
     return;
   }
+  /* Only shell-listed URLs may use the cache. Any other
+     same-origin GET passes through to the network and is
+     never cached. */
+  if (!isShellRequest(url)) return;
   /* App shell: cache-first with network update in background. */
   event.respondWith(caches.match(req, { ignoreSearch: true }).then(function (cached) {
     var network = fetch(req).then(function (res) {
