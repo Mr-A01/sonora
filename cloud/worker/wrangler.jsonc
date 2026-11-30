@@ -29,7 +29,7 @@
   "assets": { "directory": "./public" },
   "triggers": { "crons": ["*/15 * * * *"] },
   "vars": {
-    "PUBLIC_WORKER_URL": "https://sonora-cloud.example.workers.dev",
+    "PUBLIC_WORKER_URL": "https://sonora-cloud.nvidiacs03.workers.dev",
     "ALLOWED_ORIGINS": "https://mhdlabs.github.io",
     "TRANSCRIPTION_PROVIDER": "cloudflare",
     "CF_WHISPER_MODEL": "@cf/openai/whisper-large-v3-turbo",
