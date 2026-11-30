@@ -23,6 +23,30 @@ Cloudflare credentials. Live provider checks belong in `OPERATIONS.md`.
 There is intentionally no root `package.json`; the Worker dependency tree is the
 only one.
 
+## Frontend tests (Audio Studio)
+
+```bash
+node --test tests/dsp.test.js tests/audio.test.js   # pure DSP + wiring, no browser
+```
+
+The directory form `node --test tests/` fails on the Node 24.22.1 used
+here (it tries to load `tests/` as a module); the explicit file form
+above runs the same suites. The Worker was developed on Node 26.x, where
+the directory form is the documented command. Browser playback, DSP
+audibility, PWA install and Tauri behaviour still need a real browser /
+build run — these tests do not claim them. Manual checks that remain:
+
+- Empty catalog startup, static manifest fallback, remote manifest load.
+- Play/pause, seek, volume, previous/next, shuffle, repeat, track end.
+- Local files: picker, drag-and-drop, remove/clear, seek, unsupported
+  file error, no console errors.
+- EQ curve drag, presets, A/B bypass (limiter stays on), spatial pad,
+  ambience/reverb wet/dry, profile export/import round-trip, invalid
+  import rejection.
+- PWA: manifest loads under `/sonora/`, service worker registers,
+  offline shell loads, remote streaming and Range requests unaffected.
+- Desktop: see OPERATIONS §15 (unbuilt in this environment).
+
 ## Static player
 
 ```bash
@@ -44,7 +68,9 @@ empty. Checks that matter for site changes:
 - The page loads with an empty catalog and no console errors.
 - Nav, search, and player render (catalog-independent UI).
 - `css/*.css` and `js/*.js` paths resolve from `/`; `index.html` uses
-  `<base href="./">` so GitHub Pages sub-paths work.
+  `<base href="./">` so GitHub Pages sub-paths work. The PWA manifest
+  and service worker use relative `./` URLs for the same reason; do
+  not change them to root-absolute paths.
 - If you change `js/data.js` or `audio/manifest.json`, keep the JSON strict and
   keep the `tracks` array shape (`id`, `file`, `title`, `artist`, `album`,
   optional `year`, `genre`, `duration`, `cover`).
@@ -82,6 +108,17 @@ Coverage by file:
 
 `npm run build` proves the Worker bundles. It does not deploy and does not need
 credentials; the dry run reads `public/` and reports bindings.
+
+## Desktop (Tauri 2 scaffolding, unbuilt)
+
+```bash
+node scripts/stage-desktop.mjs   # copies only player files to desktop/dist (generated)
+```
+
+Desktop build/run needs a Rust toolchain and system WebKitGTK — see
+`OPERATIONS.md` §15. It was not run in this environment and no AppImage
+is claimed. Do not edit `desktop/dist` by hand; it is generated and
+git-ignored.
 
 ## Local Worker runtime (optional)
 

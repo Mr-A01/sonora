@@ -120,3 +120,36 @@
   .eq-chip{white-space:nowrap}
   .eq-note{display:none}
 }
+
+/* ---------- Audio Studio extensions (SONORA tokens only) ---------- */
+.st-sec{border-top:1px solid var(--line);margin-top:14px;padding-top:12px}
+.st-sec summary{font-family:var(--mono);font-size:10px;letter-spacing:.2em;text-transform:uppercase;color:var(--ink2);cursor:pointer;padding:4px 0}
+.st-sec summary:hover{color:var(--acc)}
+.st-row{display:flex;align-items:center;gap:12px;margin:8px 0}
+.st-lab{font-family:var(--mono);font-size:9.5px;letter-spacing:.14em;text-transform:uppercase;color:var(--mut);white-space:nowrap;min-width:110px}
+.st-row select{flex:1;background:var(--panel);color:var(--ink);border:1px solid var(--line2);border-radius:8px;padding:7px 10px;font-size:12.5px;max-width:260px}
+.st-row input[type="checkbox"]{width:18px;height:18px;accent-color:var(--acc)}
+.st-bandedit{display:flex;align-items:center;gap:10px;flex-wrap:wrap;margin-top:10px;padding-top:10px;border-top:1px solid var(--line)}
+.st-bandedit select{background:var(--panel);color:var(--ink);border:1px solid var(--line2);border-radius:8px;padding:7px 8px;font-size:12px}
+.st-bandedit .eq-slider.h{flex:1;min-width:110px}
+.st-padwrap{display:flex;gap:12px;align-items:flex-start;margin:10px 0}
+.st-pad{position:relative;width:170px;height:120px;flex:none;border:1px solid var(--line2);border-radius:10px;background:radial-gradient(circle at 50% 50%,rgba(217,164,65,.12),transparent 65%),var(--panel);cursor:crosshair;touch-action:none}
+.st-pad::before{content:"";position:absolute;left:50%;top:0;bottom:0;width:1px;background:var(--line)}
+.st-pad::after{content:"";position:absolute;top:50%;left:0;right:0;height:1px;background:var(--line)}
+.st-dot{position:absolute;width:14px;height:14px;border-radius:50%;background:var(--acc);border:2px solid #0A0908;transform:translate(-50%,-50%);left:50%;top:50%;box-shadow:0 0 12px rgba(217,164,65,.5)}
+.st-meter{display:flex;align-items:center;gap:10px;margin:6px 0;font-family:var(--mono);font-size:10px;color:var(--mut)}
+.st-meter i{display:block;height:6px;width:0%;background:var(--acc);border-radius:4px;transition:width .12s linear}
+.st-meter span{width:14px}
+.st-prof{display:flex;gap:8px;flex-wrap:wrap;margin:8px 0;align-items:center}
+.st-prof input[type="text"]{flex:1;min-width:140px;background:var(--panel);color:var(--ink);border:1px solid var(--line2);border-radius:999px;padding:8px 14px;font-size:13px}
+.st-prof select{flex:1;min-width:140px;background:var(--panel);color:var(--ink);border:1px solid var(--line2);border-radius:8px;padding:8px 10px;font-size:13px}
+.local-drop{border:1px dashed var(--line2);border-radius:12px;padding:18px;text-align:center;color:var(--ink2);font-size:13px}
+.local-drop.over{border-color:var(--acc);color:var(--acc)}
+.local-row{display:grid;grid-template-columns:1fr auto auto;gap:10px;align-items:center;padding:8px 0;border-top:1px solid var(--line);font-size:13px}
+.local-row .nm{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.local-row.playing .nm{color:var(--acc)}
+@media(max-width:640px){
+  .st-lab{min-width:86px}
+  .st-pad{width:140px;height:100px}
+  .st-bandedit{gap:8px}
+}

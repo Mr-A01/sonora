@@ -13,13 +13,20 @@ One product with two halves in one Git repository:
 | Half | What it is | Where |
 |---|---|---|
 | Public player | Static HTML/CSS/vanilla JS music player. No build step. | `index.html`, `css/`, `js/`, `audio/` |
+| Audio Studio | Unified Web Audio DSP engine + pure DSP helpers | `js/eq.js`, `js/dsp.js`, `css/eq.css`, `tests/` |
+| PWA | Manifest, icons, app-shell service worker | `manifest.webmanifest`, `sw.js`, `icons/` |
+| Desktop | Tauri 2 scaffolding (unbuilt; see OPERATIONS) | `src-tauri/`, `scripts/stage-desktop.mjs` |
 | Cloud backend | Cloudflare Worker that ingests audio from Telegram, stores it, derives metadata/lyrics, and publishes a catalog. | `cloud/worker/` |
 | Admin UI | Static SPA served by the same Worker from `cloud/worker/public/admin/`. | `cloud/worker/public/admin/` |
 | Technical docs | The only project documentation directory. | `docs/` |
 
 The player reads `GET /api/manifest.json` from the Worker when
 `window.SONORA_API` is set; otherwise it reads the static `audio/manifest.json`,
-which is an intentionally empty fallback.
+which is an intentionally empty fallback. Correction (verified in
+`loadManifest()`): when a remote request *succeeds* but returns zero tracks,
+the player returns early and does **not** then fetch the static file; the
+static file is fetched only when the remote request fails. An empty remote
+catalog therefore stays empty. This behaviour is preserved, not changed.
 
 ### Product boundaries (do not silently expand)
 
@@ -45,7 +52,14 @@ which is an intentionally empty fallback.
 ├── index.html              player shell, sets window.SONORA_API
 ├── css/                    styles.css (base), fixes.css, eq.css (equalizer)
 ├── js/                     data.js (catalog data), app.js (UI/logic),
-│                           eq.js (10-band EQ), id3.js (browser ID3 reader)
+│                           eq.js (Audio Studio engine), dsp.js (pure DSP),
+│                           id3.js (browser ID3 reader)
+├── manifest.webmanifest    PWA manifest (relative scope/start_url)
+├── sw.js                   app-shell service worker (never caches media/admin)
+├── icons/                  PWA/desktop icons (generated PNGs)
+├── tests/                  frontend node:test suites (DSP + wiring)
+├── src-tauri/              Tauri 2 scaffolding (desktop shell, unbuilt)
+├── scripts/stage-desktop.mjs  copies only player files into desktop/dist
 ├── audio/manifest.json     static fallback catalog (starts empty)
 ├── cloud/worker/
 │   ├── src/index.js        fetch / queue / scheduled entrypoints
@@ -75,7 +89,8 @@ which is an intentionally empty fallback.
 |---|---|
 | Player UI, routing, playback | `js/app.js`, then `js/data.js` for catalog shape |
 | Static catalog entries | `audio/manifest.json`, `js/data.js` header comment |
-| Equalizer / Web Audio | `js/eq.js`, `css/eq.css` |
+| Equalizer / Web Audio | `js/eq.js`, `js/dsp.js`, `css/eq.css` |
+| Audio Studio / PWA / desktop | `docs/ARCHITECTURE.md` §13, `docs/OPERATIONS.md` §15 |
 | Browser ID3 tags or cover art | `js/id3.js` (mirrors `cloud/worker/src/services/tags.js` semantics) |
 | API surface | `cloud/worker/src/index.js` — every route is registered there |
 | Public catalog payload | `src/routes/public.js` (`toManifestTrack`, `getManifest`) |
@@ -200,6 +215,16 @@ verification.
 - `settings` table exists and is unused.
 - `retryCleanup`, `telegram.getChatMember`, and `telegram.deleteWebhook` are
   exported but not called by any route.
+- `js/data.js` ships with empty `ARTISTS`/`ALBUMS`/`PLAYLISTS`/`CHARTS`
+  arrays: pages that reference ids such as `ms` render placeholder
+  ("No album" / "Unknown artist") content until real catalog data arrives
+  through the Worker manifest or `data.js`. The footer "fictional demo"
+  wording describes invented editorial content, not a bundled catalog.
+- The Audio Studio engine has no AudioWorklet path by design (native nodes
+  only); dual-deck/crossfade is deferred (see ARCHITECTURE §13). Browser
+  playback, DSP and PWA behaviour were verified only by static checks,
+  unit tests and HTTP smoke tests in this environment — no browser run
+  was available, so console/visual playback verification is still open.
 - Duration probing covers MP3 and FLAC only. M4A, OGG/Opus, and WAV are accepted
   and stored with the correct content type, but resolve to `duration: null` and
   therefore `needs_review` unless Telegram reported a duration. OGG/Opus

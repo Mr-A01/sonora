@@ -286,3 +286,74 @@ npx wrangler d1 execute sonora-cloud --remote \
    `admins.password_hash`/`salt`/`iterations`.
 6. Revoke any leaked token at the provider, then rotate here. Never commit
    `.dev.vars` or paste secrets into issues.
+
+## 15. Desktop application (Tauri 2, Linux AppImage) — scaffolding only
+
+Status: scaffolding was added but **no AppImage was built** in the
+environment where this change was made (no `cargo`/Rust toolchain, no
+Tauri CLI run). Do not claim a release artifact, size, or compatibility
+result until a real build has run. The procedure below is the intended
+one; verify each step on the build machine.
+
+### 15.1 What it is
+
+Tauri 2 is a native shell around the system WebView. On Linux that is
+WebKitGTK — the desktop app is not a fully native widget UI and does
+not eliminate system runtime dependencies. The frontend is the same
+static player; `scripts/stage-desktop.mjs` copies only the maintained
+player files into generated `desktop/dist/`, which
+`src-tauri/tauri.conf.json` packages as `frontendDist`. No backend
+secrets are embedded; cloud features use the configured `SONORA_API`
+value (empty by default, as on the web).
+
+### 15.2 Prerequisites (build machine)
+
+- Rust toolchain (`rustup`, stable) and the Tauri CLI
+  (`cargo install tauri-cli --version "^2"` or `npx @tauri-apps/cli`).
+- Node.js (for the staging script only; no frontend bundler).
+- Linux system packages for Tauri 2 / WebKitGTK 4.1, e.g. on Debian/Ubuntu:
+  `libwebkit2gtk-4.1-dev`, `libgtk-3-dev`, `libayatana-appindicator3-dev`,
+  `librsvg2-dev`, `libsoup-3.0-dev`, `build-essential`, `pkg-config`.
+  Exact package names vary by distribution — check the Tauri 2 Linux
+  prerequisites for the target distribution before building.
+- Build on an appropriately old, supported baseline (e.g. an older
+  Ubuntu LTS) if broad glibc compatibility is wanted; an AppImage built
+  against a new glibc will not run on older systems. WebKitGTK itself
+  remains a runtime dependency of the AppImage host system.
+
+### 15.3 Build
+
+```bash
+node scripts/stage-desktop.mjs
+cd src-tauri
+cargo tauri build --target appimage   # or: cargo tauri build (AppImage is the configured target)
+```
+
+Record: the produced `.AppImage` path, its byte size, executable
+permission (`ls -l`), and the result of launching it on the baseline
+system (window opens, local file picker works, remote catalog plays
+with `SONORA_API` set, DSP controls respond in WebKitGTK). Only then
+attach it to a release. Do not use a remote website URL as the
+production frontend: the app must bundle its local assets.
+
+### 15.4 Runtime dependencies (to document with the release)
+
+WebKitGTK 4.1 runtime libraries, GTK 3, and a compatible glibc are
+required on the host; the AppImage does not bundle all of them.
+List the exact libraries observed on the tested baseline in the
+release notes. Windows/Android targets are intentionally not built;
+the frontend/backend separation and minimal permissions keep them
+possible later without rework.
+
+## 16. PWA deployment notes
+
+The PWA files (`manifest.webmanifest`, `sw.js`, `icons/`) deploy with
+the existing GitHub Pages setup; no workflow change was made. Verify
+after deployment: the manifest loads at
+`https://<user>.github.io/sonora/manifest.webmanifest`, the service
+worker registers with scope `/sonora/`, and the app shell loads
+offline. If both Pages workflows are enabled in repository Settings,
+pick one (the `static.yml` upload of `.` matches the current static
+site); running both can produce competing deployments. The service
+worker never caches audio or admin responses, so catalog/media
+behaviour is unchanged when it is active.

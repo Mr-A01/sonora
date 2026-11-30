@@ -39,7 +39,10 @@ The player is build-free. `index.html` sets `window.SONORA_API` (empty by
 default). `loadManifest()` in `js/app.js`:
 
 1. If `SONORA_API` is set, `GET ${SONORA_API}/api/manifest.json`.
-2. If remote is empty or fails, `GET audio/manifest.json` (static, empty).
+2. If the remote request *fails*, `GET audio/manifest.json` (static, empty)
+   is tried once. If the remote request succeeds with zero tracks,
+   `loadManifest()` returns early and the static file is **not** fetched —
+   an empty remote catalog stays empty (verified in code; preserved).
 3. Non-empty results are merged into `ARTISTS`/`ALBUMS` via
    `mergeManifestTrack()`, which derives stable slugs from artist/album names.
 
@@ -365,3 +368,134 @@ Best-effort areas (do not describe as guarantees): metadata AI completion, lyric
 cleanup quality, Dropbox availability, quota freshness, Telegram delivery order
 (only per-source sequence is durable), and duration detection for containers
 other than MP3/FLAC.
+
+## 13. Audio Studio (player DSP, PWA, desktop)
+
+### 13.1 One graph, one source
+
+`js/eq.js` owns the only Web Audio graph. `js/dsp.js` holds the pure
+mathematics (Mid/Side matrix, RBJ biquad magnitude, seeded impulse data,
+settings sanitization, profile validation, pitch detection) with no DOM
+and no Web Audio objects, so it is unit-testable in Node.
+
+```text
+HTMLAudioElement (remote stream or local object URL)
+  -> MediaElementAudioSource (created once; init failure = plain playback)
+  -> InputGain -> Preamp -> 10x BiquadFilter (peaking, per-band freq/Q)
+  -> Bass (lowshelf/peaking) -> Treble (highshelf)
+  -> Stereo width (ChannelSplitter -> Mid/Side gains -> ChannelMerger;
+      a stereo-forcing gain up-mixes mono to dual-mono first)
+  -> Balance (StereoPannerNode) -> Spatial (dry + PannerNode, HRTF/equalpower)
+  -> Ambience (dry + ConvolverNode) -> Reverb (pre-delay + ConvolverNode)
+  -> Limiter (DynamicsCompressorNode) -> Master (unity gain;
+      the element's volume remains the master, never double-applied)
+  -> Analyser -> destination
+  Meter tap: Master -> ChannelSplitter -> 2x Analyser (no output path)
+```
+
+Rules: no graph rebuild on slider moves (parameter smoothing with
+`setTargetAtTime`, 0.02–0.05 s); a disabled limiter uses transparent
+compressor params (ratio 1, threshold 0 dB) instead of reconnecting;
+impulse responses are seeded/deterministic, cached (max 6), and rebuilt
+debounced at 160 ms; spatial auto-rotation uses one `requestAnimationFrame`
+loop, paused when the page is hidden and disabled under
+`prefers-reduced-motion`. The EQ response curve uses live
+`getFrequencyResponse()` data when the graph is running (with the actual
+`sampleRate`, not a hard-coded 44100 Hz) and the RBJ fallback otherwise.
+The RBJ fallback formula was corrected in this change: a one-sided `/a0`
+previously inflated the centre response (6.39 dB for a 6 dB band).
+
+A/B bypass neutralises EQ, tone, width, balance, spatial, ambience and
+reverb smoothly without disconnecting anything; the limiter is explicitly
+retained for output safety and the UI states this. Master volume and
+transport keep working in both states.
+
+Playback rate (0.5x–2.0x) and pitch preservation use the media element's
+`playbackRate` / `preservesPitch` (with `webkit`/`moz` fallbacks, feature
+detected). If pitch preservation is unsupported, the UI says so honestly.
+
+No AudioWorklet: the graph is native nodes, so a worklet would duplicate
+DSP logic for no benefit and add a second parity surface. No dual-deck
+playback or crossfade: two elements/graphs would double source ownership,
+risk Range/seek/local-file behaviour, and complicate recovery, for a
+feature the current queue does not need. Both decisions are deliberate
+deferrals, not omissions.
+
+No loudness normalization is claimed: the manifest contract carries no
+LUFS values, so no per-track loudness is invented. A future backend field
+could feed a per-track gain; none exists today.
+
+### 13.2 Persistence
+
+- `sonora-state-v2` is unchanged (likes, follows, playlists, history,
+  player position, volume, UI). Its `eq` snapshot now mirrors the full
+  audio settings for back-compatibility, but the canonical store is:
+- `sonora-audio-v1` — versioned DSP settings (`{version, settings, custom}`).
+  On first load it is seeded by migrating the legacy `sonora-state-v2.eq`
+  snapshot and the `sonora-eq-presets` custom presets; existing custom
+  presets are kept in both places. Malformed stores fall back to safe
+  defaults without touching the rest of `sonora-state-v2`.
+- `sonora-audio-profiles-v1` — named profiles. Import is allow-list
+  validated (unknown properties dropped, ranges clamped), capped at
+  64 KB, and malformed JSON is rejected. Import never touches unrelated
+  state. No `aurora.*` storage keys are used anywhere.
+
+### 13.3 Local files
+
+User-chosen files are played through the same `HTMLAudioElement` via
+`URL.createObjectURL`, reusing seek/queue/shuffle/repeat. They live only
+in memory, are never uploaded, never enter the catalog, and are never
+persisted (selection does not survive a restart). Object URLs are
+revoked on remove/clear; switching to a remote track keeps list URLs
+alive so the local list still plays. Unsupported extensions are rejected
+with a message; undecodable files surface the element error as a toast.
+No `decodeAudioData` is used for any track.
+
+### 13.4 Visualizer
+
+The single existing `requestAnimationFrame` loop in `startWave()` was
+extended with Spectrum, Waveform, Radial and Particles modes, quality
+(low/medium/high), DPR handling, a static frame under reduced motion,
+and no loop while hidden or paused without a live analyser. Channel
+meters are the tap in §13.1, smoothed in the engine.
+
+### 13.5 PWA
+
+`manifest.webmanifest` uses relative `start_url`/`scope` (`./`) so the
+player installs under a GitHub Pages subpath, with the SONORA theme
+colours and generated PNG icons. `sw.js` caches only the app shell
+(HTML/CSS/JS/manifest/icons). It never intercepts media requests
+(Range/206 behaviour is preserved by pass-through), never caches admin
+responses, and uses network-first for `/api/manifest.json` with the
+static manifest as fallback. Offline, only the shell is usable; the
+cloud catalog and remote media are not claimed to be offline.
+
+Both Pages workflows (`.github/workflows/static.yml` and
+`jekyll-gh-pages.yml`) are left untouched. Only one should be the
+active deployment in repository Settings; that choice is an operator
+decision, not a code change. `.nojekyll` already exists in the repo.
+
+### 13.6 Desktop (Tauri 2, scaffolding only)
+
+`src-tauri/` holds a minimal Tauri 2 shell: `Cargo.toml`, `src/main.rs`,
+`build.rs`, `tauri.conf.json` (`frontendDist` → generated `desktop/dist`,
+AppImage target only, CSP allowing the player's CDN fonts/images and
+`blob:` media), and an empty `capabilities/default.json` (no fs/shell
+plugins). `scripts/stage-desktop.mjs` (Node, no bundler) copies only
+`index.html`, `css/`, `js/`, `icons/`, `audio/manifest.json`,
+`manifest.webmanifest` and `sw.js` into `desktop/dist`; the web root
+remains the single source of truth. No AppImage was built in this
+change (no Rust toolchain in the environment); see OPERATIONS §15.
+
+### 13.7 Licensing assessment (Aurora / MusicBazi)
+
+No code was copied from either source. Aurora's supplied file carries
+no license header and its provenance is unknown; only its feature
+concepts and parameter ranges were used, reimplemented on
+`HTMLAudioElement` (its `AudioBufferSourceNode` + whole-file decode
+architecture was explicitly not ported). MusicBazi's root LICENSE is
+MIT, but several DSP/Android files carry GPL-3.0/AGPL notices, so no
+MusicBazi source was copied or ported; only architectural ideas were
+studied (pure DSP separated from DOM, one engine owning the graph,
+glide smoothing, parity/golden-test method, diagnostics). SONORA's
+DSP constants, presets, impulse generation and tests are its own.
