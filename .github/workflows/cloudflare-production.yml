@@ -168,3 +168,28 @@ jobs:
           printf '%s' "$info" | jq -e --arg expected "$WEBHOOK_URL" '.ok == true and .result.url == $expected' >/dev/null
 
           echo "Telegram webhook registered and verified: $WEBHOOK_URL"
+
+      - name: Verify deployed Worker health and public manifest
+        working-directory: cloud/worker
+        shell: bash
+        run: |
+          set -euo pipefail
+          WORKER_URL="$(node --input-type=module <<'NODE'
+          import fs from 'node:fs';
+          const source = fs.readFileSync('wrangler.jsonc', 'utf8');
+          const match = source.match(/"PUBLIC_WORKER_URL"\\s*:\\s*"([^"]+)"/);
+          if (!match) throw new Error('PUBLIC_WORKER_URL is missing');
+          process.stdout.write(new URL(match[1]).origin);
+          NODE
+          )"
+
+          health="$(curl --fail-with-body --silent --show-error --retry 3 --retry-all-errors "$WORKER_URL/api/health")"
+          printf '%s' "$health" | jq -e '
+            ([.checks[] | select(.name == "d1" and .ok == true)] | length == 1) and
+            ([.checks[] | select(.name == "queues" and .ok == true)] | length == 1) and
+            ([.checks[] | select(.name == "telegram" and .ok == true)] | length == 1)
+          ' >/dev/null
+
+          manifest="$(curl --fail-with-body --silent --show-error --retry 3 --retry-all-errors "$WORKER_URL/api/manifest.json")"
+          printf '%s' "$manifest" | jq -e '.tracks | type == "array"' >/dev/null
+          echo "Production Worker health, Telegram connectivity, D1, queues, and manifest verified."
