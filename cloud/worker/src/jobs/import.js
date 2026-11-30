@@ -1,10 +1,18 @@
 /**
- * Import pipeline: download -> probe -> tag -> R2 -> Dropbox -> lyrics -> ready.
- * Each stage records durable state so a retry only redoes unfinished work.
+ * Import pipeline: download -> probe -> tag -> Dropbox -> lyrics -> ready.
+ * Dropbox is the only storage target. Each stage records durable state so a
+ * retry only redoes unfinished work. An audio upload failure fails the
+ * import closed: the track is never published with a missing file.
+ *
+ * The analysis and upload stages are shared with the Telegram draft
+ * workflow (src/jobs/draftImport.js): analyzeAudio() and
+ * uploadAudioAndCover() are the single implementations both paths use, so
+ * channel imports and owner drafts agree on tags, duration, metadata
+ * precedence, and storage paths.
  */
-import { audioKey, coverKey, nowIso } from '../lib/ids.js';
+import { dropboxAudioPath, dropboxCoverPath, nowIso } from '../lib/ids.js';
 import { probeDuration, isPreview, audioContentType, PREVIEW_MAX_SECONDS } from '../services/audio.js';
-import { readId3, normalizeText, parseFilename } from '../services/tags.js';
+import { readTags, normalizeText, parseFilename } from '../services/tags.js';
 import { resolveMetadata, completeMetadataWithAi } from '../services/metadata.js';
 import { telegram } from '../services/telegram.js';
 import { pickTranscriber } from '../services/transcribe.js';
@@ -13,12 +21,11 @@ import {
   beginOperation,
   completeOperation,
   failOperation,
-  putR2,
   allStored,
 } from '../services/storage.js';
 import { pickAccount, uploadFile, checkAccount } from '../services/dropbox.js';
 
-function previewThreshold(env) {
+export function previewThreshold(env) {
   const configured = Number(env.PREVIEW_MAX_SECONDS);
   return Number.isFinite(configured) && configured > 0 ? configured : PREVIEW_MAX_SECONDS;
 }
@@ -37,6 +44,113 @@ function logErrorRow(db, { category, stage, trackId, message }) {
     .prepare('INSERT INTO error_log (id, category, stage, track_id, message) VALUES (?, ?, ?, ?, ?)')
     .bind(crypto.randomUUID(), category, stage, trackId, String(message).slice(0, 800))
     .run();
+}
+
+/**
+ * Shared analysis: embedded tags, duration, and deterministic metadata.
+ * No AI runs here; callers that want AI gap-filling (channel imports) do
+ * it after this step. Drafts use the resolved values as-is, so no
+ * 'ai-suggested' provenance can ever appear spuriously in a preview.
+ */
+export function analyzeAudio(bytes, ext, source = {}) {
+  // readTags dispatches on container magic (ID3/FLAC/M4A/OGG/WAV) and returns
+  // the same normalized shape as readId3; the `id3` key is kept so both
+  // import paths and embeddedLyrics() keep working unchanged.
+  const extracted = readTags(bytes);
+  const id3 = extracted;
+  const probed = probeDuration(bytes, ext);
+  const duration = Number.isInteger(source.durationSeconds)
+    ? source.durationSeconds
+    : Number.isInteger(probed)
+      ? probed
+      : null;
+  const resolved = resolveMetadata({
+    tags: id3.tags,
+    telegram: { title: source.title, artist: source.performer, album: null },
+    filename: parseFilename(source.filename),
+  });
+  return { id3, probed, duration, resolved };
+}
+
+/** Embedded lyrics only: SYLT wins, plain USLT is preserved verbatim. */
+export function embeddedLyrics(id3) {
+  if (id3.syncedLyrics && id3.syncedLyrics.length) {
+    return {
+      source: 'embedded',
+      format: 'line',
+      text: lyricSegmentsToText(id3.syncedLyrics),
+      segments: id3.syncedLyrics,
+      model: null,
+    };
+  }
+  if (id3.plainLyrics) {
+    return { source: 'embedded', format: 'plain', text: id3.plainLyrics, segments: null, model: null };
+  }
+  return null;
+}
+
+/**
+ * Shared Dropbox upload: audio is mandatory, cover is optional. Throws
+ * ImportError on an audio failure (after recording the failed operation);
+ * a failed cover upload is logged and the cover is dropped, never fatal.
+ */
+export async function uploadAudioAndCover(env, db, { trackId, bytes, ext, cover }) {
+  const account = await pickAccount(db, env, bytes.length + (cover ? cover.data.length : 0));
+  if (!account) {
+    await logErrorRow(db, {
+      category: 'dropbox_unavailable',
+      stage: 'dropbox',
+      trackId,
+      message: 'no enabled Dropbox account is configured or has capacity',
+    });
+    throw new ImportError('Dropbox upload failed: no enabled Dropbox account is configured or has capacity');
+  }
+
+  const aPath = dropboxAudioPath(trackId, ext);
+  const contentType = audioContentType(ext);
+  await beginOperation(db, {
+    trackId,
+    provider: 'dropbox',
+    objectKey: aPath,
+    objectType: 'audio',
+    accountId: account.id,
+    contentType,
+  });
+  try {
+    await uploadFile(db, env, account, aPath, bytes);
+    await completeOperation(db, { trackId, provider: 'dropbox', objectKey: aPath, sizeBytes: bytes.length });
+  } catch (err) {
+    await failOperation(db, { trackId, provider: 'dropbox', objectKey: aPath, error: err.message });
+    await logErrorRow(db, { category: 'dropbox_upload', stage: 'dropbox', trackId, message: err.message });
+    await checkAccount(db, env, account).catch(() => {});
+    throw new ImportError(`Dropbox upload failed: ${err.message}`);
+  }
+
+  let cPath = null;
+  let cAccountId = null;
+  if (cover) {
+    cPath = dropboxCoverPath(trackId, imageExt(cover.mime));
+    await beginOperation(db, {
+      trackId,
+      provider: 'dropbox',
+      objectKey: cPath,
+      objectType: 'cover',
+      accountId: account.id,
+      contentType: cover.mime,
+    });
+    try {
+      await uploadFile(db, env, account, cPath, cover.data);
+      await completeOperation(db, { trackId, provider: 'dropbox', objectKey: cPath, sizeBytes: cover.data.length });
+      cAccountId = account.id;
+    } catch (err) {
+      await failOperation(db, { trackId, provider: 'dropbox', objectKey: cPath, error: err.message });
+      // Artwork is optional; a failed cover upload must not block the audio.
+      await logErrorRow(db, { category: 'dropbox_cover', stage: 'dropbox', trackId, message: err.message });
+      cPath = null;
+    }
+  }
+
+  return { account, audioPath: aPath, coverPath: cPath, coverAccountId: cAccountId };
 }
 
 export async function importTrack(env, trackId, meta = {}) {
@@ -66,13 +180,7 @@ export async function importTrack(env, trackId, meta = {}) {
   const ext = meta.ext && /^(mp3|m4a|ogg|opus|flac|wav)$/.test(meta.ext) ? meta.ext : 'bin';
 
   // 2. Duration: trusted metadata first, never assumed zero.
-  const id3 = readId3(bytes);
-  const probed = probeDuration(bytes, ext);
-  const duration = Number.isInteger(source.durationSeconds)
-    ? source.durationSeconds
-    : Number.isInteger(probed)
-      ? probed
-      : null;
+  const { id3, duration, resolved } = analyzeAudio(bytes, ext, source);
 
   if (duration != null && isPreview(duration, previewThreshold(env))) {
     await db
@@ -83,76 +191,27 @@ export async function importTrack(env, trackId, meta = {}) {
   }
 
   // 3. Metadata: deterministic sources, then the model for gaps only.
-  const resolved = resolveMetadata({
-    tags: id3.tags,
-    telegram: { title: source.title, artist: source.performer, album: null },
-    filename: parseFilename(source.filename),
-  });
   const completed = await completeMetadataWithAi(env, resolved.values, {
     filename: source.filename,
     caption: source.caption,
   });
 
-  // 4. R2 uploads. Stable keys, independent of titles.
-  const aKey = audioKey(trackId, ext);
-  const contentType = audioContentType(ext);
-  await beginOperation(db, { trackId, provider: 'r2', objectKey: aKey });
+  // 4. Dropbox uploads (the only storage). Stable paths, independent of titles.
+  // No account, or a failed audio upload, fails the import closed.
+  let uploaded;
   try {
-    await putR2(env, aKey, bytes, contentType);
-    await completeOperation(db, { trackId, provider: 'r2', objectKey: aKey, sizeBytes: bytes.length });
+    uploaded = await uploadAudioAndCover(env, db, { trackId, bytes, ext, cover: id3.cover });
   } catch (err) {
-    await failOperation(db, { trackId, provider: 'r2', objectKey: aKey, error: err.message });
-    await logErrorRow(db, { category: 'r2_upload', stage: 'r2', trackId, message: err.message });
-    throw new ImportError(`R2 upload failed: ${err.message}`);
+    await failTrack(db, trackId, err.message, 'failed');
+    throw err;
   }
+  const { account, audioPath: aPath, coverPath: cPath, coverAccountId: cAccountId } = uploaded;
 
-  let cKey = null;
-  if (id3.cover) {
-    cKey = coverKey(trackId, imageExt(id3.cover.mime));
-    await beginOperation(db, { trackId, provider: 'r2', objectKey: cKey });
-    try {
-      await putR2(env, cKey, id3.cover.data, id3.cover.mime);
-      await completeOperation(db, { trackId, provider: 'r2', objectKey: cKey, sizeBytes: id3.cover.data.length });
-    } catch (err) {
-      await failOperation(db, { trackId, provider: 'r2', objectKey: cKey, error: err.message });
-      // Artwork is optional; a failure must not block the audio.
-      await logErrorRow(db, { category: 'r2_cover', stage: 'r2', trackId, message: err.message });
-      cKey = null;
-    }
-  }
-
-  // 5. Dropbox archive. Failure is recoverable and does not publish a broken track.
-  const account = await pickAccount(db, env, bytes.length);
-  let dropboxPath = null;
-  let dropboxAccountId = null;
-  if (account) {
-    const path = `${account.folder}/originals/${trackId}.${ext}`;
-    await beginOperation(db, { trackId, provider: 'dropbox', objectKey: path });
-    try {
-      const tokenAccount = account.access_token ? account : account;
-      await uploadFile(db, env, tokenAccount, path, bytes);
-      await completeOperation(db, { trackId, provider: 'dropbox', objectKey: path, sizeBytes: bytes.length });
-      dropboxPath = path;
-      dropboxAccountId = account.id;
-    } catch (err) {
-      await failOperation(db, { trackId, provider: 'dropbox', objectKey: path, error: err.message });
-      await logErrorRow(db, { category: 'dropbox_upload', stage: 'dropbox', trackId, message: err.message });
-      await checkAccount(db, env, account);
-    }
-  } else {
-    await logErrorRow(db, {
-      category: 'dropbox_unavailable',
-      stage: 'dropbox',
-      trackId,
-      message: 'no enabled Dropbox account is configured or has capacity',
-    });
-  }
-
-  // 6. Lyrics. Embedded synchronized lyrics win; plain text is not upgraded.
+  // 5. Lyrics. Embedded synchronized lyrics win; plain text is not upgraded.
   const lyrics = await resolveLyrics(env, db, { trackId, bytes, id3, filename: source.filename, language: completed.values.language, ext });
 
-  // 7. Publish only when every required object exists and metadata is usable.
-  const stored = await allStored(db, trackId, ['r2']);
+  // 6. Publish only when the audio object exists and metadata is usable.
+  const stored = await allStored(db, trackId, ['audio']);
   const title = completed.values.title || source.title || null;
   const artist = completed.values.artist || source.performer || null;
   const canPublish = stored && Boolean(title) && Boolean(artist) && duration != null;
@@ -161,7 +220,7 @@ export async function importTrack(env, trackId, meta = {}) {
   await db
     .prepare(
       `UPDATE tracks SET title=?, artist=?, album=?, year=?, genre=?, language=?, duration_seconds=?,
-        cover_key=?, audio_key=?, dropbox_account_id=?, dropbox_path=?, status=?, ready_at=?, error=?, updated_at=?
+        dropbox_account_id=?, dropbox_path=?, dropbox_cover_account_id=?, dropbox_cover_path=?, status=?, ready_at=?, error=?, updated_at=?
        WHERE id=?`
     )
     .bind(
@@ -172,10 +231,10 @@ export async function importTrack(env, trackId, meta = {}) {
       completed.values.genre ?? null,
       completed.values.language ?? null,
       duration,
-      cKey,
-      aKey,
-      dropboxAccountId,
-      dropboxPath,
+      account.id,
+      aPath,
+      cAccountId,
+      cPath,
       status,
       status === 'ready' ? nowIso() : null,
       canPublish
@@ -197,31 +256,18 @@ export async function importTrack(env, trackId, meta = {}) {
 }
 
 async function resolveLyrics(env, db, { trackId, bytes, id3, filename, language, ext }) {
-  if (id3.syncedLyrics && id3.syncedLyrics.length) {
+  const embedded = embeddedLyrics(id3);
+  if (embedded) {
     await saveLyrics(db, trackId, {
-      source: 'embedded',
-      format: 'line',
+      source: embedded.source,
+      format: embedded.format,
       status: 'ready',
-      text: lyricSegmentsToText(id3.syncedLyrics),
-      segments: id3.syncedLyrics,
+      text: embedded.text,
+      segments: embedded.segments,
       raw: null,
       model: null,
     });
-    return { kind: 'embedded_synced' };
-  }
-
-  if (id3.plainLyrics) {
-    // Preserved verbatim, explicitly not synchronized.
-    await saveLyrics(db, trackId, {
-      source: 'embedded',
-      format: 'plain',
-      status: 'ready',
-      text: id3.plainLyrics,
-      segments: null,
-      raw: null,
-      model: null,
-    });
-    return { kind: 'embedded_plain' };
+    return { kind: embedded.format === 'line' ? 'embedded_synced' : 'embedded_plain' };
   }
 
   // Transcription is the default path; only an explicit opt-out skips it.
@@ -307,7 +353,7 @@ export function transcriptionEnabled(env) {
   return String(env.TRANSCRIBE_ON_IMPORT ?? 'true').trim().toLowerCase() !== 'false';
 }
 
-async function saveLyrics(db, trackId, { source, format, status, text, segments, raw, model }) {
+export async function saveLyrics(db, trackId, { source, format, status, text, segments, raw, model }) {
   await db
     .prepare(
       `INSERT INTO lyrics (track_id, source, format, status, text, segments, raw_transcript, model, updated_at)

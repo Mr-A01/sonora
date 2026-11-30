@@ -33,7 +33,7 @@ test('garbage input resolves to null, not a fake duration', () => {
   assert.equal(mp3DurationSeconds(new Uint8Array(500)), null);
 });
 
-test('only MP3 and FLAC report a duration; OGG/Opus/WAV/M4A stay unknown', () => {
+test('unparseable M4A/OGG/Opus/WAV bytes resolve to null, not a fake duration', () => {
   const ogg = new Uint8Array(200);
   ogg.set([0x4f, 0x67, 0x67, 0x53], 0); // "OggS" capture pattern
   const opus = new Uint8Array(200);

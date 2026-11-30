@@ -12,13 +12,36 @@ audio from Telegram and publishes a live catalog.
 
 ## ✨ Features
 
-- **Player** — real audio playback, playlists, library, local stats, 10-band
-  equalizer, ID3 tags and embedded artwork read in the browser.
+- **Player** — real audio playback, playlists, library, local stats, ID3
+  tags and embedded artwork read in the browser.
+- **Audio Studio** — one unified Web Audio graph: enhanced 10-band EQ
+  (per-band frequency/Q, draggable response curve), bass/treble tone,
+  preamp, limiter, Mid/Side stereo width, balance, playback speed with
+  pitch preservation, HRTF/equal-power spatial audio, room ambience
+  and reverb, A/B bypass (limiter retained), visualizer modes, and
+  importable/exportable profiles. Playback stays on `HTMLAudioElement`
+  streaming — nothing is fully decoded into RAM.
+- **Local files** — play your own MP3/WAV/FLAC/OGG/M4A/AAC/OPUS files in
+  the browser via object URLs. Never uploaded, never added to the
+  catalog, and the selection does not survive a restart.
+- **PWA** — installable app shell with offline support for the player
+  UI (catalog and media still need a connection). See
+  [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) §13.5.
+- **Desktop** — Tauri 2 Linux scaffolding in `src-tauri/` (AppImage
+  target). Not built in this environment; see
+  [`docs/OPERATIONS.md`](docs/OPERATIONS.md) §15.
 - **Cloud catalog** — the player reads `GET /api/manifest.json` when
   `window.SONORA_API` is set; otherwise it uses the static, empty
   `audio/manifest.json`.
 - **Telegram intake** — a webhook queues jobs; messages carry IDs only, never audio.
-- **Pipeline** — download → duration probe → tags → R2 → Dropbox archive →
+- **Owner drafts (Telegram DM)** — audio sent by an allowlisted owner in a
+  private chat becomes a draft: a preview with per-field provenance
+  (extracted / filename-derived / user-confirmed) and Approve / Edit /
+  Discard buttons. Nothing auto-publishes; approval is always explicit.
+  Files over ~20 MB cannot be delivered by the Bot API and are refused
+  honestly. See [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) §4 and
+  [`docs/OPERATIONS.md`](docs/OPERATIONS.md) §6.
+- **Pipeline** — download → duration probe → tags → Dropbox storage →
   lyrics → publish, with durable state at each stage.
 - **Lyrics** — embedded SYLT/USLT honored; otherwise Workers AI Whisper plus a
   conservative Qwen cleanup that keeps original timings.
@@ -52,10 +75,17 @@ npm run dev                          # admin at /admin/
 ## 🧪 Tests
 
 ```bash
+# frontend DSP/wiring tests (no browser)
+node --test tests/dsp.test.js tests/audio.test.js
+
 cd cloud/worker
 npm test        # node:test, no network, mocked providers
 npm run build   # wrangler dry-run bundle check
 ```
+
+On Node 24 the Worker's `node --test tests/` directory form fails in
+this environment; the explicit file form runs the same suites. Browser
+playback verification still needs a real browser run.
 
 ## 📚 Documentation
 

@@ -1,0 +1,41 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "app": {
+    "security": {
+      "csp": "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline' https://cdn.jsdelivr.net; img-src 'self' data: blob: https:; media-src 'self' blob: https:; connect-src 'self' https:; font-src 'self' https://cdn.jsdelivr.net"
+    },
+    "windows": [
+      {
+        "fullscreen": false,
+        "height": 800,
+        "label": "main",
+        "minHeight": 600,
+        "minWidth": 900,
+        "resizable": true,
+        "title": "SONORA \u2014 Listen deeper.",
+        "width": 1280
+      }
+    ],
+    "withGlobalTauri": false
+  },
+  "build": {
+    "beforeBuildCommand": "node scripts/stage-desktop.mjs",
+    "beforeDevCommand": "node scripts/stage-desktop.mjs",
+    "frontendDist": "../desktop/dist"
+  },
+  "bundle": {
+    "active": true,
+    "category": "Music",
+    "icon": [
+      "../icons/icon-512.png"
+    ],
+    "longDescription": "SONORA desktop player: the static web player in a Tauri 2 shell, with the Audio Studio DSP engine and local-file playback.",
+    "shortDescription": "SONORA \u2014 Listen deeper.",
+    "targets": [
+      "appimage"
+    ]
+  },
+  "identifier": "com.mhdlabs.sonora",
+  "productName": "SONORA",
+  "version": "0.1.0"
+}

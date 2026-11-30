@@ -16,3 +16,7 @@ dist/
 coverage/
 *.log
 *.tmp
+
+# Tauri / desktop staging output (generated, single source stays in the web root)
+/desktop/
+src-tauri/target/

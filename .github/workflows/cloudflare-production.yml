@@ -1,0 +1,195 @@
+name: SONORA Cloudflare Production
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: sonora-cloud-${{ github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || 'production' }}
+  cancel-in-progress: false
+
+jobs:
+  test:
+    name: Test frontend and Worker
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: cloud/worker/package-lock.json
+
+      - name: Test frontend
+        run: node --test tests/*.test.js
+
+      - name: Install Worker dependencies
+        working-directory: cloud/worker
+        run: npm ci
+
+      - name: Test Worker
+        working-directory: cloud/worker
+        run: node --test tests/*.test.js
+
+      - name: Validate Worker bundle
+        working-directory: cloud/worker
+        run: npm run build
+
+  deploy:
+    name: Deploy Worker and register Telegram webhook
+    needs: test
+    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    env:
+      CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+      CLOUDFLARE_ACCOUNT_ID: '1e7b75054f8da24cc11a0e011f0cf2d8'
+      TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+      TELEGRAM_WEBHOOK_SECRET: ${{ secrets.TELEGRAM_WEBHOOK_SECRET }}
+      TELEGRAM_OWNER_IDS: ${{ secrets.TELEGRAM_OWNER_IDS }}
+      DROPBOX_APP_KEY: ${{ secrets.DROPBOX_APP_KEY }}
+      DROPBOX_APP_SECRET: ${{ secrets.DROPBOX_APP_SECRET }}
+      TOKEN_ENCRYPTION_KEY: ${{ secrets.TOKEN_ENCRYPTION_KEY }}
+      ADMIN_BOOTSTRAP_TOKEN: ${{ secrets.ADMIN_BOOTSTRAP_TOKEN }}
+      GROQ_API_KEY: ${{ secrets.GROQ_API_KEY }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: cloud/worker/package-lock.json
+
+      - name: Install Worker dependencies
+        working-directory: cloud/worker
+        run: npm ci
+
+      - name: Validate required deployment secrets
+        shell: bash
+        run: |
+          set -euo pipefail
+          for name in CLOUDFLARE_API_TOKEN TELEGRAM_BOT_TOKEN TELEGRAM_WEBHOOK_SECRET TELEGRAM_OWNER_IDS DROPBOX_APP_KEY DROPBOX_APP_SECRET TOKEN_ENCRYPTION_KEY ADMIN_BOOTSTRAP_TOKEN; do
+            if [[ -z "${!name:-}" ]]; then
+              echo "::error::Missing required GitHub Actions secret: $name"
+              exit 1
+            fi
+          done
+          if [[ ${#TELEGRAM_WEBHOOK_SECRET} -lt 16 ]]; then
+            echo "::error::TELEGRAM_WEBHOOK_SECRET must contain at least 16 characters."
+            exit 1
+          fi
+
+      - name: Apply pending D1 migrations
+        working-directory: cloud/worker
+        run: npx wrangler d1 migrations apply sonora-cloud --remote
+
+      - name: Create temporary Worker secrets file
+        working-directory: cloud/worker
+        shell: bash
+        run: |
+          set -euo pipefail
+          node <<'NODE'
+          const fs = require('node:fs');
+          const path = require('node:path');
+          const required = [
+            'TELEGRAM_BOT_TOKEN',
+            'TELEGRAM_WEBHOOK_SECRET',
+            'TELEGRAM_OWNER_IDS',
+            'DROPBOX_APP_KEY',
+            'DROPBOX_APP_SECRET',
+            'TOKEN_ENCRYPTION_KEY',
+            'ADMIN_BOOTSTRAP_TOKEN',
+          ];
+          const secrets = {};
+          for (const key of required) {
+            const value = process.env[key];
+            if (!value) throw new Error(`Missing required secret: ${key}`);
+            secrets[key] = value;
+          }
+          if (process.env.GROQ_API_KEY) secrets.GROQ_API_KEY = process.env.GROQ_API_KEY;
+          const destination = path.join(process.env.RUNNER_TEMP, 'sonora-worker-secrets.json');
+          fs.writeFileSync(destination, JSON.stringify(secrets), { mode: 0o600 });
+          NODE
+
+      - name: Deploy Worker with runtime secrets
+        working-directory: cloud/worker
+        run: npx wrangler deploy --secrets-file "$RUNNER_TEMP/sonora-worker-secrets.json"
+
+      - name: Remove temporary secrets file
+        if: always()
+        run: rm -f "$RUNNER_TEMP/sonora-worker-secrets.json"
+
+      - name: Register and verify Telegram webhook
+        working-directory: cloud/worker
+        shell: bash
+        run: |
+          set -euo pipefail
+          set +x
+
+          WORKER_URL="$(node --input-type=module <<'NODE'
+          import fs from 'node:fs';
+          const source = fs.readFileSync('wrangler.jsonc', 'utf8');
+          const match = source.match(/"PUBLIC_WORKER_URL"\s*:\s*"([^"]+)"/);
+          if (!match) throw new Error('PUBLIC_WORKER_URL is missing from wrangler.jsonc');
+          const url = new URL(match[1]);
+          if (url.protocol !== 'https:' || url.pathname !== '/' || url.search || url.hash || url.hostname.split('.').includes('example')) {
+            throw new Error('PUBLIC_WORKER_URL must be the real HTTPS Worker origin with no path, query, or fragment');
+          }
+          process.stdout.write(url.origin);
+          NODE
+          )"
+          WEBHOOK_URL="${WORKER_URL}/api/telegram/webhook"
+
+          payload="$(jq -cn \
+            --arg url "$WEBHOOK_URL" \
+            --arg secret "$TELEGRAM_WEBHOOK_SECRET" \
+            '{url:$url,secret_token:$secret,allowed_updates:["message","channel_post","callback_query"],drop_pending_updates:false}')"
+
+          response="$(curl --fail-with-body --silent --show-error --retry 3 --retry-all-errors \
+            --request POST \
+            --header 'content-type: application/json' \
+            --data "$payload" \
+            "https://api.telegram.org/bot${TELEGRAM_BOT_TOKEN}/setWebhook")"
+          printf '%s' "$response" | jq -e '.ok == true' >/dev/null
+
+          info="$(curl --fail-with-body --silent --show-error --retry 3 --retry-all-errors \
+            "https://api.telegram.org/bot${TELEGRAM_BOT_TOKEN}/getWebhookInfo")"
+          printf '%s' "$info" | jq -e --arg expected "$WEBHOOK_URL" '.ok == true and .result.url == $expected' >/dev/null
+
+          echo "Telegram webhook registered and verified: $WEBHOOK_URL"
+
+      - name: Verify deployed Worker health and public manifest
+        working-directory: cloud/worker
+        shell: bash
+        run: |
+          set -euo pipefail
+          WORKER_URL="$(node --input-type=module <<'NODE'
+          import fs from 'node:fs';
+          const source = fs.readFileSync('wrangler.jsonc', 'utf8');
+          const match = source.match(/"PUBLIC_WORKER_URL"\\s*:\\s*"([^"]+)"/);
+          if (!match) throw new Error('PUBLIC_WORKER_URL is missing');
+          process.stdout.write(new URL(match[1]).origin);
+          NODE
+          )"
+
+          health="$(curl --fail-with-body --silent --show-error --retry 3 --retry-all-errors "$WORKER_URL/api/health")"
+          printf '%s' "$health" | jq -e '
+            ([.checks[] | select(.name == "d1" and .ok == true)] | length == 1) and
+            ([.checks[] | select(.name == "queues" and .ok == true)] | length == 1) and
+            ([.checks[] | select(.name == "telegram" and .ok == true)] | length == 1)
+          ' >/dev/null
+
+          manifest="$(curl --fail-with-body --silent --show-error --retry 3 --retry-all-errors "$WORKER_URL/api/manifest.json")"
+          printf '%s' "$manifest" | jq -e '.tracks | type == "array"' >/dev/null
+          echo "Production Worker health, Telegram connectivity, D1, queues, and manifest verified."

@@ -112,7 +112,7 @@ test('deletion requires the explicit confirmation header', async () => {
   const { body, cookie } = await login(env, creds);
   const trackId = crypto.randomUUID();
   await env.DB.prepare(
-    `INSERT INTO tracks (id, title, artist, status, duration_seconds, audio_key) VALUES (?, 'A', 'B', 'ready', 200, 'audio/a.mp3')`
+    `INSERT INTO tracks (id, title, artist, status, duration_seconds, dropbox_path) VALUES (?, 'A', 'B', 'ready', 200, '/SONORA/audio/a/original.mp3')`
   ).bind(trackId).run();
 
   const headers = { cookie, ...originHeaders(), 'x-csrf-token': body.csrfToken };

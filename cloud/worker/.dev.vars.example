@@ -6,10 +6,16 @@ ADMIN_BOOTSTRAP_TOKEN=one-time-token-at-least-24-characters
 TELEGRAM_WEBHOOK_SECRET=another-long-random-secret-16plus
 PUBLIC_WORKER_URL=https://sonora-cloud.<your-subdomain>.workers.dev
 ALLOWED_ORIGINS=https://mhdlabs.github.io
-MEDIA_BASE_URL=https://sonora-cloud.<your-subdomain>.workers.dev/media
+# Storage is Dropbox-only. There is no R2 bucket and no storage URL var:
+# the manifest points at the Worker media endpoints /api/media/{id}.
 
 # --- telegram (set as a secret, not a var) ---
 TELEGRAM_BOT_TOKEN=
+
+# --- telegram owner allowlist (DM drafts; fail closed when unset/empty) ---
+# Comma-separated numeric Telegram user ids allowed to send drafts and
+# approve them. Everyone else gets only a generic refusal. Set as a secret.
+# TELEGRAM_OWNER_IDS=123456789
 
 # --- dropbox oauth app ---
 DROPBOX_APP_KEY=

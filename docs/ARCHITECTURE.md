@@ -9,10 +9,9 @@ Describes what the code in this repository actually does. Anything marked
 |---|---|---|
 | Player | Static catalog UI, playback, EQ, ID3 fallback | `index.html`, `js/`, `css/` |
 | Worker | HTTP API, Telegram intake, queue consumer, cron, media delivery | `cloud/worker/src/index.js` |
-| D1 | Authoritative catalog, jobs, storage records, admin/auth rows | `cloud/worker/migrations/0001_init.sql` |
+| D1 | Authoritative catalog, jobs, storage records, admin/auth rows | `cloud/worker/migrations/*.sql` |
 | Queues | At-least-once async import/cleanup delivery + DLQ | `wrangler.jsonc` |
-| R2 (`MEDIA`) | Public playback copies and cover art | `src/services/storage.js` |
-| Dropbox | Archived originals, multi-account | `src/services/dropbox.js` |
+| Dropbox | Only persistent file storage: audio and covers under `/SONORA/` | `src/services/dropbox.js`, `src/services/storage.js` |
 | Workers AI (`AI`) | Whisper transcription, Qwen text cleanup, metadata completion | `src/services/transcribe.js`, `lyrics.js`, `metadata.js` |
 | Admin SPA | Operator UI, same origin as the API | `cloud/worker/public/admin/` |
 | GitHub Pages | Static player hosting | `.github/workflows/` |
@@ -24,12 +23,11 @@ flowchart LR
   W -->|jobId, trackId| Q[[Queue: sonora-import]]
   Q --> WC[Queue consumer]
   WC --> TG
-  WC --> R2[(R2 MEDIA)]
-  WC --> AI[[Workers AI]]
   WC --> DBX[(Dropbox)]
+  WC --> AI[[Workers AI]]
   WC --> D1
   P[Static player] -->|GET /api/manifest.json| W
-  P -->|GET /media/*| W
+  P -->|GET /api/media/*| W
   A[Admin SPA /admin] -->|/api/admin/*| W
 ```
 
@@ -39,20 +37,28 @@ The player is build-free. `index.html` sets `window.SONORA_API` (empty by
 default). `loadManifest()` in `js/app.js`:
 
 1. If `SONORA_API` is set, `GET ${SONORA_API}/api/manifest.json`.
-2. If remote is empty or fails, `GET audio/manifest.json` (static, empty).
+2. If the remote request *fails*, `GET audio/manifest.json` (static, empty)
+   is tried once. If the remote request succeeds with zero tracks,
+   `loadManifest()` returns early and the static file is **not** fetched —
+   an empty remote catalog stays empty (verified in code; preserved).
 3. Non-empty results are merged into `ARTISTS`/`ALBUMS` via
    `mergeManifestTrack()`, which derives stable slugs from artist/album names.
 
 `GET /api/manifest.json` selects only `status='ready' AND deleted_at IS NULL AND
-audio_key IS NOT NULL`, ordered by `ready_at DESC`, capped at 2000 rows.
-`file` and `cover` are absolute URLs built from `MEDIA_BASE_URL` (fallback
-`/media`). Requests get CORS headers only when the `Origin` is in
+dropbox_path IS NOT NULL`, ordered by `ready_at DESC`, capped at 2000 rows.
+`file` and `cover` are URLs to the Worker media endpoints
+(`<PUBLIC_WORKER_URL>/api/media/<trackId>` and `.../cover`), never storage
+URLs. Requests get CORS headers only when the `Origin` is in
 `ALLOWED_ORIGINS`.
 
-Audio and covers are served by `GET|HEAD /media/<key>` from R2 with
-`accept-ranges: bytes`. Range parsing supports `bytes=a-b`, `bytes=a-`,
-`bytes=-n`; unsatisfiable ranges return `416` with `content-range: bytes */<size>`.
-Successful ranges return `206`. `..` in the key is rejected with `400`.
+Audio and covers are served by `GET|HEAD /api/media/<trackId>` (audio) and
+`/api/media/<trackId>/cover` from Dropbox, resolved through D1
+(`track_storage`), with `accept-ranges: bytes`. Only `ready`, non-deleted
+tracks stream; anything else is `404`. Range parsing supports `bytes=a-b`,
+`bytes=a-`, `bytes=-n`; unsatisfiable ranges return `416` with
+`content-range: bytes */<size>`. Successful ranges return `206`. The file is
+streamed from Dropbox without buffering and without exposing any token or
+storage URL to the browser.
 
 ## 3. Admin hosting and authenticated API
 
@@ -84,12 +90,22 @@ Session mechanics (`src/lib/auth.js`, `src/lib/crypto.js`):
 - Roles: `admins.role` ∈ `admin|viewer`; `requireAdmin` rejects non-admin roles,
   so `viewer` accounts can authenticate but cannot pass the guard.
 
-Admin routes (all under `/api/admin/`): `dashboard`, `tracks` (list/get/patch/
-delete/retry), `tracks/:id/lyrics` (PUT, manual override), `sources` (`GET`, and
-`POST` to register a chat id — the only way a chat becomes importable; `PATCH
-enabled`, `POST check`), `dropbox/accounts` (+ toggle/disconnect/check,
-`POST dropbox/connect`, `GET dropbox/callback`), `errors` (+ dead letters),
+Admin routes (all under `/api/admin/`): `dashboard` (track/job/draft
+counts, storage totals by Dropbox account, Dropbox summary, recent
+errors), `tracks` (list/get/patch/delete/retry; patch validation matches
+the Telegram owner-edit rules), `tracks/:id/lyrics` (PUT, manual
+override), `drafts` (list `awaiting_review`/`failed`; `POST
+approve`/`discard` reuse `publishDraft`/`discardDraft`), `sources`
+(`GET`, and `POST` to register a chat id — the only way a chat becomes
+importable; `PATCH enabled`, `POST check`), `dropbox/accounts` (+
+toggle, `POST disconnect` — disables the account and invalidates tokens
+without deleting files or storage rows — `POST verify`/`check`, `POST
+dropbox/connect`, `GET dropbox/callback`), `errors` (+ dead letters),
 `telegram/test`, `telegram/webhook` (register), `health`.
+
+The dashboard's queue view is limited to what D1 records: `jobs` counts
+by status. The Queue binding itself exposes no depth or consumer-lag
+metric to the Worker, so none is reported (and none is invented).
 
 `POST /api/admin/sources` body: `{ chat_id, title?, kind? }`. `chat_id` must be a
 numeric Telegram id. It is idempotent by `chat_id`: an existing row is re-enabled
@@ -131,7 +147,122 @@ survives; the cron re-enqueues it. Queue payloads never contain audio.
 
 `registerWebhook(env, workerUrl)` validates the secret length (16+) and an
 `https://` URL, then calls `setWebhook` with `allowed_updates:
-["message","channel_post"]`.
+["message","channel_post","callback_query"]`.
+
+### 4.1 Owner drafts (private chats)
+
+A second intake path, disjoint from channels: audio sent to the bot in a
+private chat by an owner. Ownership is `TELEGRAM_OWNER_IDS`
+(comma-separated numeric user ids, read at request time). An unset, empty,
+or malformed value means nobody is an owner — DM ingestion and callbacks
+fail closed. Non-owners get one generic refusal and nothing is created;
+no draft or library detail ever leaks to them.
+
+1. The update is deduped by `update_id` exactly as above, then routed by
+   `chat.type === 'private'` before any source lookup. Voice messages and
+   non-audio documents are not drafts; owners get a short help reply.
+2. `extractDmAudio()` accepts `audio` or a document with an audio MIME
+   type / known audio extension. A `drafts` row and a `tracks` row sharing
+   one UUID are created (`tracks.status='pending'`, invisible to the
+   manifest); the shared id lets the Dropbox pool (`track_storage`,
+   FK to `tracks`) and the existing deletion cleanup work unchanged.
+   `UNIQUE (telegram_chat_id, telegram_message_id)` on `drafts` prevents
+   two drafts from one message.
+3. A file larger than 20 MB is marked `failed` (`file_too_large`) and the
+   owner is told honestly that Telegram cannot deliver it and is pointed
+   at the admin direct-upload page (`/admin/`, up to 100 MB; §4.2).
+   Nothing is downloaded.
+4. Otherwise a `jobs` row (`type='import'`, `track_id=NULL`,
+   payload `{ draft_id, ext }`) is enqueued with `IMPORT_QUEUE.send({ jobId,
+   draftId })`, and the owner gets a receipt reply.
+5. `processDraft` (`src/jobs/draftImport.js`) runs the shared import core
+   — download, `analyzeAudio`, Dropbox upload — with no AI completion, so
+   provenance can only be `extracted` (embedded tags / Telegram metadata)
+   or `filename-derived`. Embedded lyrics are carried in `drafts.lyrics`;
+   transcription never runs for drafts. On reaching `awaiting_review` one
+   preview message is sent with title/artist/album/year/genre, duration,
+   file size, cover presence, and per-field provenance, plus an inline
+   keyboard (Approve / Edit metadata / Edit lyrics / Discard) and a
+   **Preview audio** URL button: a signed, 1-hour preview link
+   (`GET /api/preview/{draftId}?exp=&sig=`, HMAC-SHA256 keyed by
+   SHA-256 of `TELEGRAM_WEBHOOK_SECRET + ':preview'` over
+   `draftId:ownerId:exp`, owner taken from D1 at verification). The
+   link streams the stored draft audio with the same Range/HEAD
+   behavior as the public media route; every failure answers the same
+   generic 404. Published/discarded drafts 404 there (published tracks
+   use the public route). Administrators can also preview any
+   non-published draft with a session at
+   `GET|HEAD /api/admin/drafts/{draftId}/preview[/cover]`. Draft audio
+   is never reachable via `/api/media/*`, which still requires
+   `status='ready'`. Callback
+   data is `sonora:{draft_id}:{action}` (plus `:field` for field picks) and
+   carries no values.
+6. Callbacks are never trusted: the draft is re-fetched from D1, the
+   sender must be on the allowlist **and** be the draft's `owner_id`, and
+   the draft must be in the state the action needs. Every callback is
+   answered, including forged ones (generic reply, no change). Approve
+   requires title, artist, and a known duration, then flips the track to
+   `ready` (the only path by which a draft reaches the manifest) and
+   writes embedded lyrics if any. Discard claims the draft first, then
+   deletes the Dropbox objects via `cleanupTrack`. Editing is two-step
+   (Edit metadata → field keyboard → reply with the value); replies are
+   NFC-normalized, validated (title/artist/album 1–200 chars, year
+   1900–2100 or empty, genre 1–80, lyrics ≤ 20000, control characters
+   rejected), marked `user-confirmed`, and the preview is re-rendered.
+   `/cancel` clears a pending edit. Nothing auto-publishes, ever.
+
+Draft state machine (`drafts.status`, guarded single-`UPDATE`
+transitions in `src/db/drafts.js`; an unexpected-state transition is a
+no-op returning the current row):
+
+```text
+received ──> downloading ──> processing ──> awaiting_review ──┬─> approved ──> publishing ──> published
+                                                              └─> discarded
+   \______________ failed (bounded retry: at most 3 draft attempts) ____________/
+```
+
+A redelivered queue job for a draft at `awaiting_review` or beyond is a
+no-op; a `failed` draft retries only while `attempts < 3`, then stays
+`failed` and the job is acknowledged.
+
+### 4.2 Direct upload (admin browser upload, over the Telegram cap)
+
+`POST /api/admin/uploads` (session + CSRF + origin, like every other
+admin mutation) accepts a raw binary body — never multipart — with
+`X-File-Name`, `X-Content-Type`, and optional `X-Title`/`X-Artist`
+(non-ASCII values are percent-encoded by the SPA and decoded
+server-side). `Content-Length` must be present and ≤ 100 MiB
+(`MAX_DIRECT_UPLOAD_BYTES`, a Worker platform streaming limit: files
+above it are not supported by this path either); the body is also
+aborted mid-stream if more than the cap is read, before the rest is
+consumed. Non-audio content types are rejected with 415 via the same
+`detectAudioExtension` allowlist as everywhere else.
+
+The body is streamed chunk-by-chunk (4 MiB chunks) into a Dropbox
+upload session (`upload_session/start`, `append_v2`, `finish` in
+`src/services/dropbox.js`): at most one chunk is in Worker memory at a
+time, chunks are appended in offset order, and exactly one finish
+commits to `/SONORA/audio/{trackId}/original.{ext}`. A session that
+fails before finish commits nothing, so no partial object exists; the
+caller records the `track_storage` row as `failed` and the draft as
+`failed`. On success the storage row is `stored`, a `drafts` row with
+`source='direct_upload'` and `owner_id='admin:<username>'` is created
+(migration 0004), and the existing draft import job is enqueued.
+
+The draft job (`processDirectUploadDraft` in `src/jobs/draftImport.js`)
+does not download from Telegram. It reads only the first 1 MiB of the
+stored file (`Range: bytes=0-1048575`) for tag/cover extraction, and
+duration comes only from header values present in that head (FLAC
+STREAMINFO, MP4 `mvhd`, WAV header). MP3 frame-walk and OGG granule
+durations need the file tail and are never estimated from a truncated
+head; MP4 files with `moov` at the end may yield no tags or duration
+from the head, in which case metadata falls back to the filename and
+any admin-supplied title/artist (provenance `user-confirmed`), and the
+draft waits in `awaiting_review` with duration unknown — never
+invented. Direct-upload drafts are admin-owned: they are previewed
+only through the authenticated admin preview path, never through a
+Telegram signed URL, and no Telegram message is ever sent for them.
+Approval and discard reuse the same state machine as Telegram drafts.
 
 ## 5. Queue processing and ordering
 
@@ -141,7 +272,8 @@ survives; the cron re-enqueues it. Queue payloads never contain audio.
    ('queued','failed') AND (lease_until IS NULL OR lease_until < now)` that sets
    `status='running'`, increments `attempts`, and returns the row. No row means
    already done/leased/dead → `ack()`.
-2. Dispatch: `import` → `importTrack`; `cleanup`/`repair` → `cleanupTrack`.
+2. Dispatch: `import` → `processDraft` when the payload carries
+   `draft_id`, else `importTrack`; `cleanup`/`repair` → `cleanupTrack`.
 3. `result.ok === false && result.failures` → `failJob(..., 60)` then
    `retry({ delaySeconds: 60 })`, or `ack` when the job went `dead`.
 4. Success → `finishJob` (`succeeded`) and `ack()`.
@@ -163,14 +295,15 @@ are deliberately not serialized; there is no cross-source ordering guarantee.
 
 ## 6. D1 entities and state transitions
 
-`migrations/0001_init.sql` (only migration so far):
+`migrations/0001_init.sql`, `0002_dropbox_only.sql`, `0003_drafts.sql`, and `0004_direct_upload_drafts.sql`:
 
 | Table | Purpose / keys |
 |---|---|
 | `admins` | Admin accounts; `username` UNIQUE; PBKDF2 hash + salt + iterations; `role`, `disabled` |
 | `sessions` | `token_hash` UNIQUE, `csrf_hash`, `expires_at`, `revoked_at` |
 | `sources` | Telegram chats; `chat_id` UNIQUE; `last_sequence` ordering counter; `access_status/access_error`; `enabled` enforced by the webhook. Rows are created only by the admin registration route. |
-| `telegram_updates` | `update_id` PK — webhook dedupe |
+| `telegram_updates` | `update_id` PK — webhook dedupe; `processed_at` records handling |
+| `drafts` | Owner DM drafts and admin direct-upload drafts; id shared with the `tracks` row; `status` state machine (see §4.1); `idempotency_key` UNIQUE (`telegram:{update_id}` or `direct_upload:{id}`); `UNIQUE (telegram_chat_id, telegram_message_id)`; `source` ∈ `telegram_dm`/`direct_upload` (migration 0004); `metadata_json` (values + provenance), `lyrics`, `pending_edit`, `preview_message_id`, `attempts` |
 | `tracks` | Catalog rows; status machine; `UNIQUE (source_id, source_sequence)`, `UNIQUE (telegram_chat_id, telegram_message_id)` |
 | `track_storage` | One row per `(track_id, provider, object_key)` with `state`; PK is that triple |
 | `jobs` | Durable queue of work; `type ∈ import|transcribe|cleanup|repair`; `status ∈ queued|running|succeeded|failed|dead`; lease + attempts |
@@ -215,14 +348,15 @@ Ordered stages, each durable so a retry only redoes unfinished work:
    enforced twice (declared size and actual byte length). Failures are written to
    `error_log`; `file_too_large` is terminal, other failures leave `pending`.
 3. **Duration.** `source.durationSeconds` (Telegram's own metadata) → local probe
-   → `NULL`. `probeDuration` parses MP3 frames (ID3v2 offset + MPEG header walk)
-   and FLAC STREAMINFO. M4A/OGG/AAC return `null` — never guessed. At or below the
+   → `NULL`. `probeDuration` parses MP3 frames (ID3v2 offset + MPEG header walk),
+   FLAC STREAMINFO, M4A `mvhd`, OGG/Opus last-page granule position, and WAV
+   data size / byte rate. Anything unparseable returns `null` — never guessed. At or below the
    preview threshold the track becomes `failed` with `preview_too_short`.
 4. **Metadata.** `resolveMetadata` precedence: manual → ID3 tag → Telegram
    (title/performer) → filename. Then `completeMetadataWithAi` fills **only**
    missing fields; years must be integers in `[1900, currentYear]`. Model output
    that fails validation is dropped, not guessed.
-5. **R2 audio.** Key `audio/<trackId>.<ext>` where `ext` is one of
+5. **Dropbox audio.** Path `/SONORA/audio/<trackId>/original.<ext>` where `ext` is one of
    `mp3|m4a|ogg|opus|flac|wav|bin`. The content type comes from
    `audioContentType(ext)` in `src/services/audio.js`:
 
@@ -239,17 +373,17 @@ Ordered stages, each durable so a retry only redoes unfinished work:
    falls back to the filename when the MIME type does not identify the container.
    An unidentified container stays `bin` and is stored as opaque bytes; it is
    never relabelled as MP3.
-6. **R2 cover.** Optional. `covers/<trackId>.<png|webp|jpg>` from ID3 APIC. A
-   cover failure is logged and does not block audio.
-7. **Dropbox archive.** `pickAccount` chooses the enabled account with
+6. **Dropbox cover.** Optional. Path `/SONORA/covers/<trackId>/cover.<png|webp|jpg>`
+   from ID3 APIC. A cover failure is logged and does not block audio.
+7. **Dropbox account.** `pickAccount` chooses the enabled account with
    `health ∈ (healthy, unverified)` and enough quota (1 MB headroom), smallest
-   `quota_used` first. Upload path `<folder>/originals/<trackId>.<ext>`, mode
-   overwrite. Failure is logged, the account is health-checked, and the track is
-   still publishable (Dropbox is not in the publish gate).
+   `quota_used` first. A missing account, or a failed audio upload, fails the
+   import closed: the track becomes `failed` and is never published with a
+   missing file.
 8. **Lyrics** — see §9.
-9. **Publish.** `canPublish = allStored(db, id, ['r2']) && title && artist &&
+9. **Publish.** `canPublish = allStored(db, id, ['audio']) && title && artist &&
    duration != null`. Status is `ready` (with `ready_at`) or `needs_review` (with
-   an `incomplete: ...` reason). `cover_key`, `audio_key`, and Dropbox fields are
+   an `incomplete: ...` reason). The Dropbox paths and account ids are
    written in the same update.
 
 ## 8. Deletion and recovery
@@ -261,11 +395,9 @@ A `cleanup` job is enqueued; if enqueue fails, cleanup runs inline.
 
 `cleanupTrack` is idempotent:
 
-- R2 audio: delete, mark the `track_storage` row `deleted`.
-- R2 cover: `deleteR2IfUnreferenced` counts other non-deleted tracks with the
-  same `cover_key`; shared artwork is preserved.
-- Dropbox: delete `<dropbox_path>` on the recorded account; HTTP `409` means
-  already gone and is treated as success.
+- Dropbox audio: delete `/SONORA/audio/<trackId>/original.<ext>`, mark the `track_storage` row `deleted`.
+- Dropbox cover: delete `/SONORA/covers/<trackId>/cover.<ext>` (per-track paths, so no shared-artwork counting), mark the row `deleted`.
+- An object whose account is missing or disconnected is left in Dropbox and logged (`dropbox_delete_skipped`): disconnecting an account must not delete its files.
 - Any failure → status stays `deleting` with `cleanup_failed: ...`, and both the
   cron and the admin Retry re-attempt.
 - All succeeded → `status='deleted'`, `error=NULL`. The row is retained.
@@ -346,16 +478,15 @@ checked_at }`:
 | `d1` | `SELECT COUNT(*) FROM tracks` succeeds |
 | `telegram` | `getMe` + `getWebhookInfo` from the Worker (real outbound call) |
 | `workers_ai` | round-trip on `CLEANUP_MODEL` |
-| `r2` | put → get → delete of a `_health/<ts>.txt` probe |
 | `queues` | binding present + job counts |
-| `dropbox` | stored account health rows (does **not** call Dropbox) |
+| `dropbox` | live `checkAccount` per enabled account (token refresh, identity, quota) |
 
 No tokens are returned; a test asserts the bot token and Groq key never appear in
 the response. `GET /api/admin/health` returns the same report on the admin origin.
 
 ## 12. API boundaries
 
-- Browser → Worker: `/api/manifest.json`, `/api/tracks/:id/lyrics`, `/media/*`.
+- Browser → Worker: `/api/manifest.json`, `/api/tracks/:id/lyrics`, `/api/media/*`.
 - Telegram → Worker: `/api/telegram/webhook` (secret header).
 - Admin SPA → Worker: `/api/admin/*` (session cookie + CSRF + origin allowlist).
 - Worker → providers: Telegram Bot API, Dropbox API, Workers AI, optional Groq.
@@ -363,5 +494,153 @@ the response. `GET /api/admin/health` returns the same report on the admin origi
 
 Best-effort areas (do not describe as guarantees): metadata AI completion, lyric
 cleanup quality, Dropbox availability, quota freshness, Telegram delivery order
-(only per-source sequence is durable), and duration detection for containers
-other than MP3/FLAC.
+(only per-source sequence is durable), and duration detection for corrupt or
+truncated containers (which resolve to `null`).
+
+## 13. Audio Studio (player DSP, PWA, desktop)
+
+### 13.1 One graph, one source
+
+`js/eq.js` owns the only Web Audio graph. `js/dsp.js` holds the pure
+mathematics (Mid/Side matrix, RBJ biquad magnitude, seeded impulse data,
+settings sanitization, profile validation, pitch detection) with no DOM
+and no Web Audio objects, so it is unit-testable in Node.
+
+```text
+HTMLAudioElement (remote stream or local object URL)
+  -> MediaElementAudioSource (created once; init failure = plain playback)
+  -> InputGain -> Preamp -> 10x BiquadFilter (peaking, per-band freq/Q)
+  -> Bass (lowshelf/peaking) -> Treble (highshelf)
+  -> Stereo width (ChannelSplitter -> Mid/Side gains -> ChannelMerger;
+      a stereo-forcing gain up-mixes mono to dual-mono first)
+  -> Balance (StereoPannerNode) -> Spatial (dry + PannerNode, HRTF/equalpower)
+  -> Ambience (dry + ConvolverNode) -> Reverb (pre-delay + ConvolverNode)
+  -> Limiter (DynamicsCompressorNode) -> Master (unity gain;
+      the element's volume remains the master, never double-applied)
+  -> Analyser -> destination
+  Meter tap: Master -> ChannelSplitter -> 2x Analyser (no output path)
+```
+
+Rules: no graph rebuild on slider moves (parameter smoothing with
+`setTargetAtTime`, 0.02–0.05 s); a disabled limiter uses transparent
+compressor params (ratio 1, threshold 0 dB) instead of reconnecting;
+impulse responses are seeded/deterministic, cached (max 6), and rebuilt
+debounced at 160 ms; spatial auto-rotation uses one `requestAnimationFrame`
+loop, paused when the page is hidden and disabled under
+`prefers-reduced-motion`. The EQ response curve uses live
+`getFrequencyResponse()` data when the graph is running (with the actual
+`sampleRate`, not a hard-coded 44100 Hz) and the RBJ fallback otherwise.
+The RBJ fallback formula was corrected in this change: a one-sided `/a0`
+previously inflated the centre response (6.39 dB for a 6 dB band).
+
+A/B bypass neutralises EQ, tone, width, balance, spatial, ambience and
+reverb smoothly without disconnecting anything; the limiter is explicitly
+retained for output safety and the UI states this. Master volume and
+transport keep working in both states.
+
+Playback rate (0.5x–2.0x) and pitch preservation use the media element's
+`playbackRate` / `preservesPitch` (with `webkit`/`moz` fallbacks, feature
+detected). If pitch preservation is unsupported, the UI says so honestly.
+
+No AudioWorklet: the graph is native nodes, so a worklet would duplicate
+DSP logic for no benefit and add a second parity surface. No dual-deck
+playback or crossfade: two elements/graphs would double source ownership,
+risk Range/seek/local-file behaviour, and complicate recovery, for a
+feature the current queue does not need. Both decisions are deliberate
+deferrals, not omissions.
+
+No loudness normalization is claimed: the manifest contract carries no
+LUFS values, so no per-track loudness is invented. A future backend field
+could feed a per-track gain; none exists today.
+
+### 13.2 Persistence
+
+- `sonora-state-v2` is unchanged (likes, follows, playlists, history,
+  player position, volume, UI). Its `eq` snapshot now mirrors the full
+  audio settings for back-compatibility, but the canonical store is:
+- `sonora-audio-v1` — versioned DSP settings (`{version, settings, custom}`).
+  On first load it is seeded by migrating the legacy `sonora-state-v2.eq`
+  snapshot and the `sonora-eq-presets` custom presets; existing custom
+  presets are kept in both places. Malformed stores fall back to safe
+  defaults without touching the rest of `sonora-state-v2`.
+- `sonora-audio-profiles-v1` — named profiles. Import is allow-list
+  validated (unknown properties dropped, ranges clamped), capped at
+  64 KB, and malformed JSON is rejected. Import never touches unrelated
+  state. No `aurora.*` storage keys are used anywhere.
+
+### 13.3 Local files
+
+User-chosen files are played through the same `HTMLAudioElement` via
+`URL.createObjectURL`, reusing seek/queue/shuffle/repeat. They live only
+in memory, are never uploaded, never enter the catalog, and are never
+persisted (selection does not survive a restart). Object URLs are
+revoked on remove/clear; switching to a remote track keeps list URLs
+alive so the local list still plays. Unsupported extensions are rejected
+with a message; undecodable files surface the element error as a toast.
+No `decodeAudioData` is used for any track.
+
+### 13.4 Visualizer
+
+The single existing `requestAnimationFrame` loop in `startWave()` was
+extended with Spectrum, Waveform, Radial and Particles modes, quality
+(low/medium/high), DPR handling, and a pure frame-decision helper
+(`SonoraDSP.vizFrameDecision`, tested in `tests/dsp.test.js`): while
+paused, hidden, or under reduced motion the loop draws at most one
+static frame and then stops, leaving the last drawn frame on the
+canvas; it restarts only on play or when the page becomes visible
+while playing. A `pause` listener stops the loop immediately, and
+`closePlayer()` clears the pending frame id. Channel meters are the
+tap in §13.1, smoothed in the engine. The loop itself is not executed
+in Node tests (it needs DOM/canvas/rAF); browser behaviour remains
+to be verified manually.
+
+### 13.5 PWA
+
+`manifest.webmanifest` uses relative `start_url`/`scope` (`./`) so the
+player installs under a GitHub Pages subpath, with the SONORA theme
+colours and generated PNG icons. `sw.js` caches only the app shell
+(HTML/CSS/JS/manifest/icons). It never intercepts media requests
+(Range/206 behaviour is preserved by pass-through), never caches admin
+responses, and uses network-first for `/api/manifest.json` with the
+static manifest as fallback. Offline, only the shell is usable; the
+cloud catalog and remote media are not claimed to be offline. Cache
+cleanup on activation deletes only outdated caches owned by SONORA
+(the `sonora-` prefix); unrelated caches under the same origin are
+preserved — see `tests/sw-cache.test.js`, which executes the real
+`sw.js` against a fake Cache Storage. Audio-graph behaviour (routing,
+width, dry/wet, limiter, A/B, graceful Web Audio failure) is covered
+by `tests/audio-graph.test.js` against a stubbed Web Audio
+implementation; no real AudioContext or audible playback has been
+tested.
+
+Both Pages workflows are kept, but only `static.yml` deploys
+automatically on pushes to `main`: `jekyll-gh-pages.yml` is
+manual-only (`workflow_dispatch`), so two independent
+`deploy-pages` jobs can no longer race on the same `pages`
+concurrency group. `.nojekyll` already exists in the repo, and
+the static upload of `.` matches the current static site.
+
+### 13.6 Desktop (Tauri 2, scaffolding only)
+
+`src-tauri/` holds a minimal Tauri 2 shell: `Cargo.toml`, `src/main.rs`,
+`build.rs`, `tauri.conf.json` (`frontendDist` → generated `desktop/dist`,
+AppImage target only, CSP allowing the player's CDN fonts/images and
+`blob:` media), and an empty `capabilities/default.json` (no fs/shell
+plugins). `scripts/stage-desktop.mjs` (Node, no bundler) copies only
+`index.html`, `css/`, `js/`, `icons/`, `audio/manifest.json`,
+`manifest.webmanifest` and `sw.js` into `desktop/dist`; the web root
+remains the single source of truth. No AppImage was built in this
+change (no Rust toolchain in the environment); see OPERATIONS §15.
+
+### 13.7 Licensing assessment (Aurora / MusicBazi)
+
+No code was copied from either source. Aurora's supplied file carries
+no license header and its provenance is unknown; only its feature
+concepts and parameter ranges were used, reimplemented on
+`HTMLAudioElement` (its `AudioBufferSourceNode` + whole-file decode
+architecture was explicitly not ported). MusicBazi's root LICENSE is
+MIT, but several DSP/Android files carry GPL-3.0/AGPL notices, so no
+MusicBazi source was copied or ported; only architectural ideas were
+studied (pure DSP separated from DOM, one engine owning the graph,
+glide smoothing, parity/golden-test method, diagnostics). SONORA's
+DSP constants, presets, impulse generation and tests are its own.

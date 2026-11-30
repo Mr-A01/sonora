@@ -8,11 +8,10 @@
     {
       "binding": "DB",
       "database_name": "sonora-cloud",
-      "database_id": "REPLACE_WITH_D1_DATABASE_ID",
+      "database_id": "02a45d0a-e930-4d7a-95ed-d5ca77922d71",
       "migrations_dir": "migrations"
     }
   ],
-  "r2_buckets": [{ "binding": "MEDIA", "bucket_name": "sonora-media" }],
   "queues": {
     "producers": [{ "binding": "IMPORT_QUEUE", "queue": "sonora-import" }],
     "consumers": [
@@ -30,9 +29,8 @@
   "assets": { "directory": "./public" },
   "triggers": { "crons": ["*/15 * * * *"] },
   "vars": {
-    "PUBLIC_WORKER_URL": "https://sonora-cloud.example.workers.dev",
+    "PUBLIC_WORKER_URL": "https://sonora-cloud.nvidiacs03.workers.dev",
     "ALLOWED_ORIGINS": "https://mhdlabs.github.io",
-    "MEDIA_BASE_URL": "https://sonora-cloud.example.workers.dev/media",
     "TRANSCRIPTION_PROVIDER": "cloudflare",
     "CF_WHISPER_MODEL": "@cf/openai/whisper-large-v3-turbo",
     "CLEANUP_MODEL": "@cf/qwen/qwen3.8-27b",

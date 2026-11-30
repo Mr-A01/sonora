@@ -1,3 +1,43 @@
+/** Minimal syntactically valid JPEG with a real SOF0 header (baseline). */
+export function makeJpeg(width = 2, height = 2) {
+  const parts = [
+    new Uint8Array([0xff, 0xd8]), // SOI
+    // APP0 JFIF
+    new Uint8Array([0xff, 0xe0, 0x00, 0x10, 0x4a, 0x46, 0x49, 0x46, 0x00, 0x01, 0x01, 0x00, 0x00, 0x01, 0x00, 0x01, 0x00, 0x00]),
+    // SOF0: length 17, precision 8, height, width, 3 components
+    new Uint8Array([
+      0xff, 0xc0, 0x00, 0x11, 0x08,
+      (height >> 8) & 0xff, height & 0xff, (width >> 8) & 0xff, width & 0xff,
+      0x03, 0x01, 0x22, 0x00, 0x02, 0x11, 0x01, 0x03, 0x11, 0x01,
+    ]),
+    // SOS + a few entropy bytes + EOI
+    new Uint8Array([0xff, 0xda, 0x00, 0x08, 0x01, 0x01, 0x00, 0x00, 0x3f, 0x00, 0xaa, 0xff, 0xd9]),
+  ];
+  return concat(parts);
+}
+
+/** Minimal valid PNG: signature + IHDR + IEND (CRC fields are zeroed; parsers here do not check CRC). */
+export function makePng(width = 2, height = 2) {
+  const ihdr = new Uint8Array(25);
+  ihdr.set([0x00, 0x00, 0x00, 0x0d], 0); // length 13
+  ihdr.set([0x49, 0x48, 0x44, 0x52], 4); // IHDR
+  ihdr[8] = (width >>> 24) & 0xff;
+  ihdr[9] = (width >>> 16) & 0xff;
+  ihdr[10] = (width >>> 8) & 0xff;
+  ihdr[11] = width & 0xff;
+  ihdr[12] = (height >>> 24) & 0xff;
+  ihdr[13] = (height >>> 16) & 0xff;
+  ihdr[14] = (height >>> 8) & 0xff;
+  ihdr[15] = height & 0xff;
+  ihdr[16] = 8; // bit depth
+  ihdr[17] = 2; // colour type RGB
+  return concat([
+    new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]),
+    ihdr,
+    new Uint8Array([0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4e, 0x44, 0xae, 0x42, 0x60, 0x82]),
+  ]);
+}
+
 /** Builds synthetic MPEG-1 Layer III frames so duration probing is exercised for real. */
 export function makeMp3({ seconds = 60, id3 = null } = {}) {
   const frameLen = Math.floor((144 * 128000) / 44100); // 417

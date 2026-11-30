@@ -129,19 +129,14 @@ test('manifest exposes only ready tracks and returns empty for a fresh DB', asyn
   assert.deepEqual(body.tracks, []);
 });
 
-test('media route serves range requests', async () => {
+test('legacy key-based media route is gone', async () => {
   const env = fakeEnv({ AI: fakeAi() });
-  await env.MEDIA.put('audio/x.mp3', new Uint8Array([1, 2, 3, 4, 5, 6, 7, 8]));
-  const res = await worker.fetch(
-    new Request('https://sonora.test/media/audio/x.mp3', { headers: { range: 'bytes=2-5' } }),
-    env
-  );
-  assert.equal(res.status, 206);
-  assert.equal(res.headers.get('content-range'), 'bytes 2-5/8');
+  const res = await worker.fetch(new Request('https://sonora.test/media/audio/x.mp3'), env);
+  assert.equal(res.status, 404, 'media is served only via /api/media/{trackId}');
 });
 
 test('media route rejects path traversal', async () => {
   const env = fakeEnv();
-  const res = await worker.fetch(new Request('https://sonora.test/media/../secrets'), env);
+  const res = await worker.fetch(new Request('https://sonora.test/api/media/../secrets'), env);
   assert.equal(res.status, 404);
 });

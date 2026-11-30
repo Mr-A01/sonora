@@ -42,6 +42,8 @@ dialog::backdrop{background:#000a}
   <nav id="nav" hidden>
     <button data-view="dashboard" aria-current="page">Dashboard</button>
     <button data-view="tracks">Tracks</button>
+    <button data-view="drafts">Drafts</button>
+    <button data-view="upload">Upload</button>
     <button data-view="sources">Sources</button>
     <button data-view="dropbox">Dropbox</button>
     <button data-view="errors">Errors</button>
@@ -64,13 +66,35 @@ dialog::backdrop{background:#000a}
     </div>
   </section>
 
-  <section id="dashboard"><h2>Overview</h2><div id="stats" class="grid"></div><div id="recent" class="card" style="margin-top:16px"></div></section>
+  <section id="dashboard"><h2>Overview</h2><div id="stats" class="grid"></div><div id="recent" class="card" style="margin-top:16px"></div><div id="dashExtra"></div></section>
 
   <section id="tracks">
     <h2>Tracks</h2>
     <div class="card">
       <div class="row"><input id="q" placeholder="Search title, artist, album, id" style="max-width:320px"><button class="act" id="search">Search</button></div>
       <div id="trackList" style="margin-top:12px"></div>
+    </div>
+  </section>
+
+  <section id="drafts">
+    <h2>Drafts awaiting review</h2>
+    <div class="card"><p class="muted" style="margin-top:0">Telegram drafts wait here until approved. Approving publishes the stored draft metadata; discarding deletes its Dropbox files. Nothing auto-publishes.</p><div id="draftList"></div></div>
+  </section>
+
+  <section id="upload">
+    <h2>Direct upload</h2>
+    <div class="card">
+      <p class="muted" style="margin-top:0">Upload an audio file directly to Dropbox (up to 100 MB) — the alternative for files Telegram cannot deliver (over about 20 MB). The file becomes an admin-owned draft for review in <b>Drafts</b>; nothing is published automatically, and it is previewable only here, never through a Telegram link.</p>
+      <form id="uploadForm">
+        <label for="upFile">Audio file (mp3, m4a, ogg, opus, flac, wav; max 100 MB)</label>
+        <input id="upFile" type="file" accept=".mp3,.m4a,.mp4,.aac,.ogg,.oga,.opus,.flac,.wav,.wave,audio/*" required>
+        <label for="upTitle" style="margin-top:10px">Title (optional)</label>
+        <input id="upTitle">
+        <label for="upArtist" style="margin-top:10px">Artist (optional)</label>
+        <input id="upArtist">
+        <p id="uploadMsg" class="muted" role="status"></p>
+        <button class="act" type="submit">Upload</button>
+      </form>
     </div>
   </section>
 

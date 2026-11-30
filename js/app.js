@@ -23,6 +23,92 @@ var audioEl=new Audio();
 audioEl.preload="metadata";
 audioEl.volume=0.85;
 
+/* ========== LOCAL AUDIO FILES (in-memory only) ==========
+   Files chosen by the user are played through the SAME audio
+   element via object URLs — never decoded in full, never
+   uploaded, never added to the cloud catalog, never persisted.
+   Object URLs live only while the track is in the local list:
+   revoked on remove/clear (and on page unload by the browser).
+   Switching to a remote track keeps list URLs alive so the
+   local list still plays; revoking them there would break it. */
+var LOCAL_EXTS={mp3:'audio/mpeg',wav:'audio/wav',flac:'audio/flac',ogg:'audio/ogg',m4a:'audio/mp4',aac:'audio/aac',opus:'audio/ogg'};
+var localTracks=[];
+var localRegistry=(window.SonoraDSP&&SonoraDSP.createUrlRegistry)?SonoraDSP.createUrlRegistry(window.URL):null;
+function localExtOf(name){var m=String(name||'').toLowerCase().match(/\.([a-z0-9]+)$/);return m?m[1]:'';}
+function fmtDur(sec){if(!isFinite(sec)||sec<=0)return '0:00';return fmt(Math.floor(sec));}
+function addLocalFiles(fileList){
+  if(!fileList||!fileList.length)return;
+  var added=0,rejected=[];
+  var wasEmpty=!localTracks.length;
+  for(var i=0;i<fileList.length;i++){
+    var f=fileList[i];var ext=localExtOf(f.name);
+    if(!LOCAL_EXTS[ext]){rejected.push(f.name);continue;}
+    var id='local-'+Date.now().toString(36)+'-'+i+'-'+Math.floor(Math.random()*1e6);
+    var url=null;
+    try{url=localRegistry?localRegistry.add(id,f):(window.URL?URL.createObjectURL(f):null);}catch(e){url=null;}
+    if(!url){rejected.push(f.name);continue;}
+    localTracks.push({id:id,name:f.name,size:f.size||0,type:f.type||LOCAL_EXTS[ext],ext:ext,url:url,duration:'0:00',file:f});
+    added++;
+  }
+  if(rejected.length)toast('Unsupported file: '+rejected.slice(0,3).join(', ')+(rejected.length>3?' …':'')+' — MP3, WAV, FLAC, OGG, M4A, AAC, OPUS only.');
+  if(added){
+    if(wasEmpty&&!S.playing.al)playLocal(0);
+    else toast(added+' local file(s) added');
+    if(window.EQ&&EQ.refreshPanel)EQ.refreshPanel();
+    try{renderMini();renderPlayerIfOpen();}catch(e){}
+  }
+}
+function playLocal(idx){
+  if(idx<0||idx>=localTracks.length)return;
+  var lt=localTracks[idx];
+  S.playing={al:'__local__',i:idx,t:0,on:true,ctx:'local'};
+  try{audioEl.onerror=function(){toast('Could not play this file in this browser: '+lt.name);};}catch(e){}
+  try{audioEl.src=lt.url;audioEl.currentTime=0;}catch(e){}
+  if(window.EQ&&EQ.applyRate)EQ.applyRate();
+  var pr=audioEl.play();
+  if(pr&&pr.catch)pr.catch(function(){toast('Could not start audio — this browser may not decode '+lt.ext.toUpperCase());});
+  try{renderMini();renderPlayerIfOpen();syncPlayingRows();}catch(e){}
+}
+function removeLocal(idx){
+  if(idx<0||idx>=localTracks.length)return;
+  var wasPlaying=S.playing.al==='__local__'&&S.playing.i===idx;
+  var lt=localTracks[idx];
+  if(localRegistry)localRegistry.remove(lt.id);
+  else{try{URL.revokeObjectURL(lt.url);}catch(e){}}
+  localTracks.splice(idx,1);
+  if(wasPlaying){try{audioEl.pause();}catch(e){}S.playing={al:null,i:0,t:0,on:false,ctx:null};}
+  else if(S.playing.al==='__local__'&&S.playing.i>idx)S.playing.i--;
+  if(window.EQ&&EQ.refreshPanel)EQ.refreshPanel();
+  try{renderMini();renderPlayerIfOpen();}catch(e){}
+}
+function clearLocal(){
+  if(S.playing.al==='__local__'){try{audioEl.pause();}catch(e){}S.playing={al:null,i:0,t:0,on:false,ctx:null};}
+  if(localRegistry)localRegistry.clear();
+  else{for(var i=0;i<localTracks.length;i++){try{URL.revokeObjectURL(localTracks[i].url);}catch(e){}}}
+  localTracks.length=0;
+  if(window.EQ&&EQ.refreshPanel)EQ.refreshPanel();
+  try{renderMini();renderPlayerIfOpen();}catch(e){}
+}
+function localPanelHTML(){
+  var h='<div class="local-drop" id="localDrop">Drop audio files here, or <label style="color:var(--acc);cursor:pointer;text-decoration:underline">choose files<input id="localFileInput" type="file" accept=".mp3,.wav,.flac,.ogg,.m4a,.aac,.opus,audio/*" multiple hidden></label></div>';
+  h+='<p class="eq-note" style="margin:8px 0">Local files play in this browser only, are never uploaded, and do not survive a restart. MP3, WAV, FLAC, OGG, M4A, AAC, OPUS where the browser can decode them.</p>';
+  if(!localTracks.length)h+='<p class="eq-note">No local files yet.</p>';
+  localTracks.forEach(function(lt,i){
+    var playing=S.playing.al==='__local__'&&S.playing.i===i;
+    h+='<div class="local-row'+(playing?' playing':'')+'"><button type="button" class="nm" data-a="local-play" data-i="'+i+'" style="text-align:left;background:none;border:none;color:inherit;font:inherit;cursor:pointer">'+esc(lt.name)+' <span class="mn">'+lt.ext.toUpperCase()+' · '+lt.duration+'</span></button><span class="mn">'+(lt.size?Math.round(lt.size/1024)+' KB':'')+'</span><button type="button" class="ibtn" style="width:30px;height:30px" data-a="local-remove" data-i="'+i+'" aria-label="Remove '+esc(lt.name)+'">'+ic('x',13)+'</button></div>';
+  });
+  if(localTracks.length)h+='<div class="eq-actions"><button type="button" class="eq-btn" data-a="local-clear">CLEAR LOCAL LIST</button></div>';
+  return h;
+}
+window.LocalFiles={add:addLocalFiles,play:playLocal,remove:removeLocal,clear:clearLocal,panelHTML:localPanelHTML,get tracks(){return localTracks;}};
+audioEl.addEventListener('loadedmetadata',function(){
+  if(S.playing.al==='__local__'&&localTracks[S.playing.i]){
+    localTracks[S.playing.i].duration=fmtDur(audioEl.duration);
+    if(window.EQ&&EQ.refreshPanel)EQ.refreshPanel();
+  }
+});
+
+
 function trackMeta(alId,idx){
   var al=album(alId);var tr=(al&&al.tracks&&al.tracks[idx])||null;
   return tr;
@@ -127,6 +213,8 @@ function clearState(){
     localStorage.removeItem('sonora-state');
     localStorage.removeItem('sonora-vol');
     localStorage.removeItem('sonora-eq-presets');
+    localStorage.removeItem('sonora-audio-v1');
+    localStorage.removeItem('sonora-audio-profiles-v1');
   }catch(e){}
 }
 window.saveState=saveState;window.loadState=loadState;window.clearState=clearState;
@@ -370,7 +458,10 @@ function ic(n,s){s=s||18;var P={
  sliders:'<path d="M4 7h8M16 7h4M4 12h4M12 12h8M4 17h10M18 17h2"/><circle cx="14" cy="7" r="2"/><circle cx="10" cy="12" r="2"/><circle cx="16" cy="17" r="2"/>'
 }[n]||'';return '<svg class="ic" width="'+s+'" height="'+s+'" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">'+P+'</svg>';}
 /* PLAYBACK */
-function nowTrack(){if(!S.playing.al)return null;var al=album(S.playing.al);var tr=al.tracks[S.playing.i]||{id:'',t:'',d:'0:00'};return {al:al,i:S.playing.i,id:tr.id,t:tr.t,d:tr.d};}
+function nowTrack(){if(!S.playing.al)return null;
+  if(S.playing.al==='__local__'){var lt=localTracks[S.playing.i];if(!lt)return null;
+    return {al:{id:'__local__',t:'Local files',a:'__local__',img:IMG.ORB,tracks:[]},i:S.playing.i,id:lt.id,t:lt.name,d:lt.duration||'0:00',local:true};}
+  var al=album(S.playing.al);var tr=al.tracks[S.playing.i]||{id:'',t:'',d:'0:00'};return {al:al,i:S.playing.i,id:tr.id,t:tr.t,d:tr.d};}
 
 function setVolume(v){
   v=Math.max(0,Math.min(1,v));
@@ -428,7 +519,7 @@ function shortcutsHelp(){
     ['S','Toggle shuffle'],
     ['R','Cycle repeat (off → all → one)'],
     ['F','Open full player'],
-    ['E','Toggle EQ panel'],
+    ['E','Toggle Audio Studio panel'],
     ['Shift + E','EQ bypass / enable'],
     ['Esc','Close player / search / modal'],
     ['⌘ / Ctrl + K','Search'],
@@ -469,6 +560,7 @@ function play(alId,idx,ctx){
   if(resume){audioEl.addEventListener('loadedmetadata',function h(){try{audioEl.currentTime=resume;}catch(e){}audioEl.removeEventListener('loadedmetadata',h);});}
   else{try{audioEl.currentTime=0;}catch(e){}}
   ensureId3(alId,S.playing.i);
+  if(window.EQ&&EQ.applyRate)EQ.applyRate();
   var pr=audioEl.play();
   if(pr&&pr.catch)pr.catch(function(err){
     console.warn('play failed',err);
@@ -486,6 +578,14 @@ function togglePlay(){
   renderMini();renderPlayerIfOpen();syncPlayingRows();
 }
 function nextTrack(fromEnded){
+  if(S.playing.al==='__local__'){
+    if(fromEnded&&S.repeat==='one'){try{audioEl.currentTime=0;}catch(e){}audioEl.play().catch(function(){});S.playing.on=true;renderMini();renderPlayerIfOpen();return;}
+    var n=localTracks.length;if(!n)return;
+    var ni;
+    if(S.shuffle){ni=n<=1?0:Math.floor(Math.random()*n);if(n>1&&ni===S.playing.i)ni=(ni+1)%n;}
+    else{ni=S.playing.i+1;if(ni>=n){if(S.repeat==='all'||!fromEnded)ni=0;else{S.playing.on=false;try{audioEl.pause();}catch(e){}renderMini();renderPlayerIfOpen();return;}}}
+    playLocal(ni);return;
+  }
   if(!S.playing.al&&!S.radio)return;
   if(fromEnded&&S.repeat==='one'){try{audioEl.currentTime=0;}catch(e){}audioEl.play().catch(function(){});S.playing.on=true;renderMini();renderPlayerIfOpen();return;}
   if(S.queue.length){playRef(S.queue.shift());return;}
@@ -511,6 +611,10 @@ function nextTrack(fromEnded){
   play(S.playing.al,ni,S.playing.ctx);
 }
 function prevTrack(){
+  if(S.playing.al==='__local__'){
+    if(audioEl.currentTime>3){try{audioEl.currentTime=0;}catch(e){}S.playing.t=0;syncProgressUI();return;}
+    playLocal((S.playing.i-1+localTracks.length)%Math.max(1,localTracks.length));return;
+  }
   if(!S.playing.al)return;
   if(audioEl.currentTime>3){try{audioEl.currentTime=0;}catch(e){}S.playing.t=0;syncProgressUI();return;}
   var al=album(S.playing.al);
@@ -891,7 +995,7 @@ function openPlayer(){
  var nt=nowTrack();if(!nt){play('ms',0);nt=nowTrack();}
  var a=artist(nt.al.a);var P=$('#player');
  P.classList.add('open');P.classList.toggle('playing',S.playing.on);
- var tabs=['queue','lyrics','credits'];
+ var tabs=['queue','lyrics','local','credits'];
  P.innerHTML='<div class="pbg"><img src="'+coverFor(nt.al,nt)+'" alt=""></div><div class="pin">'
  +'<div class="top"><button class="ibtn" style="border:none" data-a="player-close" aria-label="Close">'+ic('down',20)+'</button><span class="mn">'+(S.playing.ctx==='radio'?'RADIO':'NOW PLAYING')+' — '+esc(nt.al.t).toUpperCase()+'</span><button class="ibtn '+(S.ambient?'fill':'')+'" style="'+(S.ambient?'':'border:none')+'" data-a="ambient" aria-label="Ambient mode">'+ic('glow',18)+'</button><button class="ibtn" id="eqBtn" data-a="eq-toggle" title="Equalizer (E)" aria-label="Equalizer" aria-pressed="'+(window.EQ&&EQ.isOpen&&EQ.isOpen()?'true':'false')+'" style="border:none'+(window.EQ&&EQ.isOpen&&EQ.isOpen()?';color:var(--acc)':'')+'">'+ic('sliders',18)+'</button></div>'
  +'<div class="mid"><div class="art"><img src="'+coverFor(nt.al,nt)+'" alt="'+esc(nt.al.t)+' artwork"></div>'
@@ -918,6 +1022,11 @@ function openPlayer(){
  startWave();setTimeout(function(){bindSeekBars();bindVolTrack();},80);
 }
 function ptabHTML(){
+ if(S.ptab==='local'){
+  return '<div class="mn" style="margin-bottom:10px">LOCAL FILES — THIS BROWSER ONLY</div>'
+   +'<p class="it" style="color:var(--mut);margin-bottom:12px">Files are never uploaded and do not survive a restart. The Audio Studio panel has the same list.</p>'
+   +(window.LocalFiles?LocalFiles.panelHTML():'<p class="it">Local support unavailable.</p>');
+ }
  if(S.ptab==='queue'){var nt=nowTrack();
   if(!nt)return '<p class="it" style="color:var(--mut)">Nothing playing.</p>';
   var up=nt.al.tracks.slice(S.playing.i+1,S.playing.i+6);
@@ -932,41 +1041,106 @@ function ptabHTML(){
  var a=artist(nowTrack().al.a);
  return '<div class="mn" style="margin-bottom:10px">CREDITS</div>'+[['Written by',a.name],['Produced by',a.name+' & J. Ribeiro'],['Performed by',a.name],['Publisher','Sonora Publishing'],['Label','Sonora Records'],['Copyright','℗ & © 2026 Sonora Records — fictional demo'],['Devices','This browser · Living-room speaker (demo)']].map(function(c){return '<div style="display:flex;justify-content:space-between;gap:14px;padding:10px 0;border-top:1px solid var(--line);font-size:13px"><span style="color:var(--mut)">'+c[0]+'</span><span style="text-align:right">'+c[1]+'</span></div>';}).join('');
 }
-function closePlayer(){$('#player').classList.remove('open');cancelAnimationFrame(waveRaf);}
+function closePlayer(){$('#player').classList.remove('open');cancelAnimationFrame(waveRaf);waveRaf=0;}
 function startWave(){
  cancelAnimationFrame(waveRaf);
  var cv=$('#wave');if(!cv)return;
  var dpr=Math.min(2,devicePixelRatio||1);
- var r0=cv.getBoundingClientRect();cv.width=r0.width*dpr;cv.height=56*dpr;cv.getContext('2d').scale(dpr,dpr);
- var analyser=null,adata=null;
+ var analyser=null,adata=null,fdata=null,particles=[];
+ var frameNo=0;
+ function viz(){return (window.EQ&&EQ.getSettings)?EQ.getSettings().visualizer:{mode:'waveform',quality:'medium'};}
+ function sizeCanvas(){
+   var r0=cv.getBoundingClientRect();if(r0.width<10)return false;
+   var w=Math.round(r0.width*dpr),h=Math.round(56*dpr);
+   if(cv.width!==w||cv.height!==h){cv.width=w;cv.height=h;}
+   return true;
+ }
  function draw(now){
-  var ctx=cv.getContext('2d');var w=cv.width/dpr,h=56;
-  ctx.clearRect(0,0,w,h);
+  var decision=(window.SonoraDSP&&SonoraDSP.vizFrameDecision)?SonoraDSP.vizFrameDecision({playing:!!S.playing.on,reducedMotion:!!RM,hidden:!!document.hidden,drawn:frameNo>0}):(document.hidden?'stop':(!S.playing.on?'static':'animate'));
+  if(!sizeCanvas()){waveRaf=decision==='animate'?requestAnimationFrame(draw):0;return;}
+  if(decision==='stop'){waveRaf=0;return;}
+  var ctx2=cv.getContext('2d');var w=cv.width/dpr,h=56;
+  ctx2.setTransform(dpr,0,0,dpr,0,0);
+  ctx2.clearRect(0,0,w,h);
   var nt=nowTrack();var prog=nt?S.playing.t/durS(nt.d):0;
   var acc=getComputedStyle(document.documentElement).getPropertyValue('--acc').trim()||'#D9A441';
-  ctx.lineWidth=1.4;
+  var v=viz();
+  /* Static: one frame, no loop. The last animated frame stays on
+     the canvas when playback pauses after at least one frame. */
+  if(decision==='static'){drawStatic(ctx2,w,h,acc);waveRaf=0;return;}
+  if(!analyser&&window.EQ&&EQ.analyser){try{analyser=EQ.analyser;adata=new Uint8Array(analyser.frequencyBinCount);fdata=new Uint8Array(analyser.frequencyBinCount);}catch(e){analyser=null;}}
+  frameNo++;
+  var skip=(v.quality==='low'&&frameNo%2===0);
+  if(!skip){
+    if(v.mode==='spectrum')drawSpectrum(ctx2,w,h,acc);
+    else if(v.mode==='radial')drawRadial(ctx2,w,h,acc,now);
+    else if(v.mode==='particles')drawParticles(ctx2,w,h,acc,now);
+    else drawWaveform(ctx2,w,h,acc,prog,now);
+    if(window.EQ&&EQ.paintMeters&&frameNo%6===0)EQ.paintMeters();
+  }
+  waveRaf=requestAnimationFrame(draw);
+ }
+ function drawStatic(ctx2,w,h,acc){
+  ctx2.strokeStyle='rgba(242,238,230,.18)';ctx2.lineWidth=1.4;ctx2.beginPath();
+  for(var x=0;x<=w;x+=3){var y=h/2+Math.sin(x/w*9)*0.3*h*0.36;if(x===0)ctx2.moveTo(x,y);else ctx2.lineTo(x,y);}
+  ctx2.stroke();
+ }
+ function drawWaveform(ctx2,w,h,acc,prog,now){
+  ctx2.lineWidth=1.4;
   function path(){
-    if(!analyser&&window.EQ&&EQ.analyser){try{analyser=EQ.analyser;adata=new Uint8Array(analyser.frequencyBinCount);}catch(e){analyser=null;}}
-    ctx.beginPath();
+    ctx2.beginPath();
     if(analyser&&adata){
-      /* live waveform from the EQ analyser (Web Audio) */
-      analyser.getByteTimeDomainData(adata);
-      var n=adata.length;
-      for(var xa=0;xa<=w;xa+=3){
-        var v=(adata[Math.min(n-1,Math.floor(xa/w*n))]-128)/128;
-        var ya=h/2+v*(h*0.46);
-        if(xa===0)ctx.moveTo(xa,ya);else ctx.lineTo(xa,ya);
-      }
+      analyser.getByteTimeDomainData(adata);var n=adata.length;
+      for(var xa=0;xa<=w;xa+=3){var vv=(adata[Math.min(n-1,Math.floor(xa/w*n))]-128)/128;var ya=h/2+vv*(h*0.46);if(xa===0)ctx2.moveTo(xa,ya);else ctx2.lineTo(xa,ya);}
       return;
     }
-    /* fallback fake wave — AudioContext not started yet (no user gesture) */
-    for(var x=0;x<=w;x+=3){var p=x/w;var amp=(Math.sin(p*9+(S.playing.on?now/900:0))*0.5+Math.sin(p*23-(S.playing.on?now/1400:0))*0.3+Math.sin(p*47)*0.2);var env=0.35+0.65*Math.sin(p*Math.PI);var y=h/2+amp*env*(h*0.36)*(S.playing.on?1:0.5);if(x===0)ctx.moveTo(x,y);else ctx.lineTo(x,y);}}
-  path();ctx.strokeStyle='rgba(242,238,230,.18)';ctx.stroke();
-  ctx.save();ctx.beginPath();ctx.rect(0,0,w*prog,h);ctx.clip();path();ctx.strokeStyle=acc;ctx.stroke();ctx.restore();
-  waveRaf=requestAnimationFrame(draw);
+    for(var x=0;x<=w;x+=3){var pp=x/w;var amp=(Math.sin(pp*9+(S.playing.on?now/900:0))*0.5+Math.sin(pp*23-(S.playing.on?now/1400:0))*0.3+Math.sin(pp*47)*0.2);var env=0.35+0.65*Math.sin(pp*Math.PI);var y=h/2+amp*env*(h*0.36)*(S.playing.on?1:0.5);if(x===0)ctx2.moveTo(x,y);else ctx2.lineTo(x,y);}
+  }
+  path();ctx2.strokeStyle='rgba(242,238,230,.18)';ctx2.stroke();
+  ctx2.save();ctx2.beginPath();ctx2.rect(0,0,w*prog,h);ctx2.clip();path();ctx2.strokeStyle=acc;ctx2.stroke();ctx2.restore();
+ }
+ function drawSpectrum(ctx2,w,h,acc){
+  var bars=viz().quality==='high'?96:(viz().quality==='low'?32:64);
+  var bw=w/bars;
+  if(analyser&&fdata){
+    analyser.getByteFrequencyData(fdata);var n=fdata.length;
+    for(var i=0;i<bars;i++){var val=fdata[Math.floor(i/bars*n)]/255;var bh=Math.max(2,val*h*0.92);ctx2.fillStyle=i/bars<prog?'#D9A441':'rgba(242,238,230,.28)';ctx2.fillRect(i*bw+1,h-bh,bw-2,bh);}
+  }else{
+    for(var j=0;j<bars;j++){var bh2=(0.25+0.5*Math.abs(Math.sin(j*0.7)))*(S.playing.on?1:0.4)*h*0.7;ctx2.fillStyle='rgba(242,238,230,.28)';ctx2.fillRect(j*bw+1,h-bh2,bw-2,bh2);}
+  }
+ }
+ function drawRadial(ctx2,w,h,acc,now){
+  var cx=w/2,cy=h/2,R=Math.min(w,h)/2-4,bars=viz().quality==='high'?72:(viz().quality==='low'?24:48);
+  if(analyser&&fdata)analyser.getByteFrequencyData(fdata);
+  ctx2.save();ctx2.translate(cx,cy);
+  for(var i=0;i<bars;i++){
+    var ang=(i/bars)*Math.PI*2;var val=0.3;
+    if(analyser&&fdata){val=fdata[Math.floor(i/bars*fdata.length)]/255;}
+    else val=0.3+0.3*Math.sin(now/500+i);
+    var len=4+val*(R*0.7);
+    ctx2.strokeStyle=i/bars<prog?acc:'rgba(242,238,230,.35)';ctx2.lineWidth=2;
+    ctx2.beginPath();ctx2.moveTo(Math.cos(ang)*(R-len),Math.sin(ang)*(R-len));ctx2.lineTo(Math.cos(ang)*R,Math.sin(ang)*R);ctx2.stroke();
+  }
+  ctx2.restore();
+ }
+ function drawParticles(ctx2,w,h,acc,now){
+  var energy=0.3;
+  if(analyser&&fdata){analyser.getByteFrequencyData(fdata);var sum=0;for(var i=0;i<fdata.length;i++)sum+=fdata[i];energy=sum/fdata.length/255;}
+  var target=viz().quality==='high'?90:(viz().quality==='low'?25:50);
+  while(particles.length<target)particles.push({x:Math.random()*w,y:Math.random()*h,vx:(Math.random()-0.5)*0.6,vy:-0.2-Math.random()*0.5,r:1+Math.random()*2.2});
+  if(particles.length>target)particles.length=target;
+  for(var j=0;j<particles.length;j++){var pt=particles[j];pt.x+=pt.vx;pt.y+=pt.vy*(0.4+energy);if(pt.y<0){pt.y=h;pt.x=Math.random()*w;}if(pt.x<0)pt.x=w;if(pt.x>w)pt.x=0;
+    ctx2.fillStyle='rgba(217,164,65,'+(0.25+energy*0.6)+')';ctx2.beginPath();ctx2.arc(pt.x,pt.y,pt.r*(0.6+energy),0,Math.PI*2);ctx2.fill();}
  }
  waveRaf=requestAnimationFrame(draw);
 }
+document.addEventListener('visibilitychange',function(){
+  if(!document.hidden&&S.playing.on&&$('#player').classList.contains('open')&&!waveRaf)startWave();
+});
+audioEl.addEventListener('play',function(){if($('#player').classList.contains('open')&&!waveRaf)startWave();});
+/* Pausing stops the loop at once: the last drawn frame stays on
+   the canvas. The play listener above restarts the single loop. */
+audioEl.addEventListener('pause',function(){cancelAnimationFrame(waveRaf);waveRaf=0;});
 /* SEARCH */
 function openSearch(){
  var ov=$('#searchOv');ov.classList.add('open');
@@ -1103,6 +1277,9 @@ document.addEventListener('click',function(e){
     (function(){var eb=$('#eqBtn');if(eb)eb.setAttribute('aria-pressed',(window.EQ&&EQ.isOpen&&EQ.isOpen())?'true':'false');
       if(eb)eb.style.color=(window.EQ&&EQ.isOpen&&EQ.isOpen())?'var(--acc)':'';})();
     break;
+  case 'local-play':playLocal(+t.getAttribute('data-i'));break;
+  case 'local-remove':removeLocal(+t.getAttribute('data-i'));break;
+  case 'local-clear':clearLocal();toast('Local list cleared');break;
   case 'reset-app':
     if(confirm('Reset SONORA? This clears likes, library, history, EQ presets and player state.')){clearState();location.reload();}
     break;
@@ -1166,6 +1343,23 @@ $('#modal').addEventListener('click',function(e){if(e.target.id==='modal')closeM
  for(var i=0;i<evs.length;i++)document.addEventListener(evs[i],eqBoot,{once:true});
 })();
 if(window.EQ){EQ.onChange=function(){saveState();};}
+/* Local file drag & drop on the full player and the Audio Studio panel. */
+document.addEventListener('dragover',function(e){
+  if(e.dataTransfer&&e.dataTransfer.types&&Array.prototype.indexOf.call(e.dataTransfer.types,'Files')>=0){
+    var pl=$('#player');var eqp=document.getElementById('eqPanel');
+    if(pl&&pl.classList.contains('open')){e.preventDefault();if(eqp)eqp.classList.add('local-drop');}
+  }
+});
+document.addEventListener('drop',function(e){
+  var pl=$('#player');
+  if(!pl||!pl.classList.contains('open'))return;
+  if(!e.dataTransfer||!e.dataTransfer.files||!e.dataTransfer.files.length)return;
+  e.preventDefault();
+  addLocalFiles(e.dataTransfer.files);
+});
+document.addEventListener('change',function(e){
+  if(e.target&&e.target.id==='localFileInput'&&e.target.files)addLocalFiles(e.target.files);
+});
 loadManifest();
 render();
 renderMini(); /* show restored (paused) track from sonora-state-v2 */
