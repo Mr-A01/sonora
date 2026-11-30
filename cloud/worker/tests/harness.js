@@ -1,6 +1,6 @@
 /** Minimal D1 shim over node:sqlite so the worker's SQL is tested for real. */
 import { DatabaseSync } from 'node:sqlite';
-import { readFileSync } from 'node:fs';
+import { readFileSync, readdirSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { dirname, join } from 'node:path';
 
@@ -36,8 +36,10 @@ class Statement {
 export function createTestDb() {
   const db = new DatabaseSync(':memory:');
   db.exec('PRAGMA foreign_keys = ON;');
-  const schema = readFileSync(join(here, '..', 'migrations', '0001_init.sql'), 'utf8');
-  db.exec(schema);
+  const migrationsDir = join(here, '..', 'migrations');
+  for (const name of readdirSync(migrationsDir).filter((f) => f.endsWith('.sql')).sort()) {
+    db.exec(readFileSync(join(migrationsDir, name), 'utf8'));
+  }
   return {
     raw: db,
     prepare(sql) {
@@ -66,48 +68,213 @@ export function fakeAi({ transcript = 'سلام دنیا', cleaned = null, fail 
   };
 }
 
-/** In-memory R2 bucket with Range-ready semantics. */
-export function fakeR2() {
-  const store = new Map();
-  return {
-    store,
-    async put(key, value, opts = {}) {
-      const bytes = value instanceof Uint8Array ? value : new TextEncoder().encode(String(value));
-      store.set(key, { bytes, httpMetadata: opts.httpMetadata || {} });
-    },
-    async get(key) {
-      const entry = store.get(key);
-      if (!entry) return null;
-      return { body: entry.bytes, size: entry.bytes.length, httpMetadata: entry.httpMetadata, httpEtag: '"test"' };
-    },
-    async head(key) {
-      const entry = store.get(key);
-      if (!entry) return null;
-      return { size: entry.bytes.length, httpMetadata: entry.httpMetadata, httpEtag: '"test"' };
-    },
-    async delete(key) {
-      store.delete(key);
-    },
-  };
-}
-
 export function fakeQueue() {
   const sent = [];
   return { sent, async send(body) { sent.push(body); } };
+}
+
+/** A Dropbox account with a valid cached access token (no refresh round-trip). */
+export async function seedDropboxAccount(db, overrides = {}) {
+  const id = overrides.id || crypto.randomUUID();
+  const expires = new Date(Date.now() + 3600_000).toISOString();
+  await db
+    .prepare(
+      `INSERT INTO dropbox_accounts (id, label, refresh_token_enc, refresh_token_iv, access_token, access_expires_at, enabled, health, quota_used, quota_total, folder)
+       VALUES (?, ?, 'x', 'y', ?, ?, ?, 'healthy', ?, ?, ?)`
+    )
+    .bind(
+      id,
+      overrides.label || 'Test account',
+      overrides.accessToken || 'dbx-test-token',
+      expires,
+      overrides.enabled ?? 1,
+      overrides.quotaUsed ?? 0,
+      overrides.quotaTotal ?? 1_000_000_000_000,
+      overrides.folder || '/SONORA'
+    )
+    .run();
+  return id;
+}
+
+function jsonResponse(value, status = 200) {
+  return new Response(JSON.stringify(value), { status, headers: { 'content-type': 'application/json' } });
+}
+
+/**
+ * Stubs global fetch for Telegram downloads and the Dropbox API against an
+ * in-memory store (Map<path, {bytes}>). Anything else falls through to the
+ * real fetch. Returns { restore, requests, store }.
+ */
+export function stubExternal({
+  telegramBytes = null,
+  telegramFailDownload = false,
+  dropboxStore = new Map(),
+  failDropboxUpload = false,
+  failDropboxDelete = false,
+  // Upload-session failures (1-based append call index, or finish).
+  failUploadSessionAppendAt = null,
+  failUploadSessionFinish = false,
+  // When true, session chunk bytes are discarded after recording their
+  // length/offset (keeps large overflow tests bounded in memory).
+  discardSessionBytes = false,
+} = {}) {
+  const original = globalThis.fetch;
+  const requests = [];
+  const sessions = new Map();
+  let sessionSeq = 0;
+  let appendCalls = 0;
+  globalThis.fetch = async (url, init = {}) => {
+    const u = String(url);
+    const headers = new Headers(init.headers || {});
+    let parsedBody = null;
+    if (typeof init.body === 'string' && init.body.startsWith('{')) {
+      try {
+        parsedBody = JSON.parse(init.body);
+      } catch {
+        parsedBody = null;
+      }
+    }
+    let apiArg = null;
+    try {
+      apiArg = headers.get('dropbox-api-arg') ? JSON.parse(headers.get('dropbox-api-arg')) : null;
+    } catch {
+      apiArg = null;
+    }
+    const chunkLength =
+      init.body instanceof Uint8Array
+        ? init.body.length
+        : init.body instanceof ArrayBuffer
+          ? init.body.byteLength
+          : null;
+    requests.push({
+      url: u,
+      authorization: headers.get('authorization'),
+      range: headers.get('range'),
+      apiArg: headers.get('dropbox-api-arg'),
+      apiArgParsed: apiArg,
+      chunkLength,
+      sessionOffset: apiArg?.cursor?.offset ?? null,
+      body: parsedBody,
+    });
+
+    if (u.includes('/sendMessage') || u.includes('/editMessageText')) {
+      return jsonResponse({ ok: true, result: { message_id: 4242, chat: { id: parsedBody?.chat_id ?? 0 } } });
+    }
+    if (u.includes('/answerCallbackQuery')) {
+      return jsonResponse({ ok: true, result: true });
+    }
+    if (u.includes('/getMe')) {
+      return jsonResponse({ ok: true, result: { id: 1, username: 'sonora_test_bot' } });
+    }
+
+    if (u.includes('/getFile')) {
+      return jsonResponse({ ok: true, result: { file_path: 'voice/file', file_size: telegramBytes?.length ?? 0 } });
+    }
+    if (u.includes('/file/bot')) {
+      if (telegramFailDownload) return new Response('nope', { status: 500 });
+      return new Response(telegramBytes, { headers: { 'content-length': String(telegramBytes?.length ?? 0) } });
+    }
+    if (u.includes('oauth2/token')) {
+      return jsonResponse({ access_token: 'dbx-test-token', expires_in: 14400 });
+    }
+    if (u.includes('/users/get_current_account')) {
+      return jsonResponse({ account_id: 'dbid:test-account', email: 'test@example.invalid', name: { display_name: 'Test Account' } });
+    }
+    if (u.includes('/users/get_space_usage')) {
+      return jsonResponse({ used: 0, allocation: { allocated: 1_000_000_000_000 } });
+    }
+    if (u.includes('/files/get_metadata')) {
+      const { path } = JSON.parse(typeof init.body === 'string' ? init.body : '{}');
+      const entry = dropboxStore.get(path);
+      if (!entry) return jsonResponse({ error_summary: 'path/not_found/' }, 409);
+      return jsonResponse({ '.tag': 'file', name: path.split('/').pop(), path_lower: path.toLowerCase(), size: entry.bytes.length, content_hash: `hash-${entry.bytes.length}` });
+    }
+    if (u.includes('/files/upload_session/start')) {
+      sessionSeq++;
+      const sessionId = `sess-${sessionSeq}`;
+      sessions.set(sessionId, { chunks: [], total: 0 });
+      return jsonResponse({ session_id: sessionId });
+    }
+    if (u.includes('/files/upload_session/append_v2')) {
+      appendCalls++;
+      if (failUploadSessionAppendAt != null && appendCalls === failUploadSessionAppendAt) {
+        return new Response('session append failed', { status: 500 });
+      }
+      const session = sessions.get(apiArg?.cursor?.session_id);
+      if (!session) return jsonResponse({ error_summary: 'session/not_found/' }, 409);
+      const body = init.body instanceof Uint8Array ? init.body : new Uint8Array(await new Response(init.body).arrayBuffer());
+      session.chunks.push({ offset: apiArg.cursor.offset, length: body.length, bytes: discardSessionBytes ? null : body.slice() });
+      session.total += body.length;
+      return new Response(null, { status: 204 });
+    }
+    if (u.includes('/files/upload_session/finish')) {
+      if (failUploadSessionFinish) return new Response('session finish failed', { status: 500 });
+      const session = sessions.get(apiArg?.cursor?.session_id);
+      if (!session) return jsonResponse({ error_summary: 'session/not_found/' }, 409);
+      const body = init.body instanceof Uint8Array ? init.body : new Uint8Array(await new Response(init.body).arrayBuffer());
+      const commitPath = apiArg?.commit?.path;
+      const total = session.total + body.length;
+      let assembled;
+      if (discardSessionBytes) {
+        assembled = new Uint8Array(total);
+      } else {
+        assembled = new Uint8Array(total);
+        let at = 0;
+        for (const chunk of session.chunks) {
+          assembled.set(chunk.bytes, at);
+          at += chunk.bytes.length;
+        }
+        assembled.set(body, at);
+      }
+      dropboxStore.set(commitPath, { bytes: assembled, contentType: 'application/octet-stream' });
+      sessions.set(apiArg.cursor.session_id, { ...session, finishedPath: commitPath, finishedTotal: total });
+      return jsonResponse({ '.tag': 'file', name: commitPath.split('/').pop(), path_lower: commitPath.toLowerCase(), size: total });
+    }
+    if (u.includes('/files/upload')) {
+      if (failDropboxUpload) return new Response('upload failed', { status: 500 });
+      const { path } = JSON.parse(headers.get('dropbox-api-arg') || '{}');
+      const body = init.body instanceof Uint8Array ? init.body : new Uint8Array(await new Response(init.body).arrayBuffer());
+      dropboxStore.set(path, { bytes: body.slice(), contentType: headers.get('content-type') });
+      return jsonResponse({ '.tag': 'file', name: path.split('/').pop(), path_lower: path.toLowerCase(), size: body.length });
+    }
+    if (u.includes('/files/download')) {
+      const { path } = JSON.parse(headers.get('dropbox-api-arg') || '{}');
+      const entry = dropboxStore.get(path);
+      if (!entry) return jsonResponse({ error_summary: 'path/not_found/' }, 409);
+      const range = headers.get('range');
+      if (range) {
+        const m = /^bytes=(\d*)-(\d*)$/.exec(range.trim());
+        const start = m && m[1] !== '' ? Number(m[1]) : 0;
+        const end = m && m[2] !== '' ? Number(m[2]) : entry.bytes.length - 1;
+        const slice = entry.bytes.slice(start, end + 1);
+        return new Response(slice, {
+          status: 206,
+          headers: { 'content-range': `bytes ${start}-${end}/${entry.bytes.length}`, 'content-length': String(slice.length) },
+        });
+      }
+      return new Response(entry.bytes, { headers: { 'content-length': String(entry.bytes.length) } });
+    }
+    if (u.includes('/files/delete_v2')) {
+      if (failDropboxDelete) return new Response('delete failed', { status: 500 });
+      const { path } = JSON.parse(typeof init.body === 'string' ? init.body : '{}');
+      dropboxStore.delete(path);
+      return jsonResponse({ metadata: { '.tag': 'file', path_lower: path.toLowerCase() } });
+    }
+    return original(url, init);
+  };
+  return { store: dropboxStore, requests, sessions, restore: () => { globalThis.fetch = original; } };
 }
 
 export function fakeEnv(overrides = {}) {
   return {
     DB: createTestDb(),
     AI: fakeAi(),
-    MEDIA: fakeR2(),
     IMPORT_QUEUE: fakeQueue(),
     TOKEN_ENCRYPTION_KEY: 'test-encryption-key-please-rotate',
     ALLOWED_ORIGINS: 'https://mhdlabs.github.io',
     PUBLIC_WORKER_URL: 'https://sonora-cloud.test.workers.dev',
     TELEGRAM_BOT_TOKEN: '123456:test-bot-token',
     TELEGRAM_WEBHOOK_SECRET: 'secret-token-abcdefghijklmnop',
-    MEDIA_BASE_URL: 'https://sonora-cloud.test.workers.dev/media',
     ...overrides,
   };
 }

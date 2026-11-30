@@ -41,6 +41,7 @@ function show(view) {
   });
   if (view === 'dashboard') loadDashboard();
   if (view === 'tracks') loadTracks();
+  if (view === 'drafts') loadDrafts();
   if (view === 'sources') loadSources();
   if (view === 'dropbox') loadDropbox();
   if (view === 'errors') loadErrors();
@@ -103,7 +104,88 @@ async function loadDashboard() {
     (data.audit.length
       ? `<table>${data.audit.map((a) => `<tr><td>${esc(a.action)}</td><td class="muted">${esc(a.target || '')}</td><td class="muted">${esc(a.created_at)}</td></tr>`).join('')}</table>`
       : '<p class="muted">No actions recorded.</p>');
+  const gb = (n) => (n / 1e9).toFixed(2) + ' GB';
+  $('#dashExtra').innerHTML =
+    '<div class="card"><h2>Drafts</h2>' +
+    (Object.keys(data.drafts || {}).length
+      ? `<table>${Object.entries(data.drafts).map(([k, v]) => `<tr><td>${esc(k)}</td><td><b>${v}</b></td></tr>`).join('')}</table>`
+      : '<p class="muted">No drafts.</p>') +
+    '<h2 style="margin-top:16px">Storage (Dropbox only)</h2>' +
+    `<p>${data.storage.objects} stored object(s), ${gb(data.storage.bytes)} total.</p>` +
+    (data.storage.by_account.length
+      ? `<table><tr><th>Account</th><th>Objects</th><th>Bytes</th></tr>${data.storage.by_account.map((r) => `<tr><td class="muted">${esc(r.dropbox_account_id || '—')}</td><td>${r.objects}</td><td>${gb(r.bytes)}</td></tr>`).join('')}</table>`
+      : '') +
+    '<h2 style="margin-top:16px">Dropbox accounts</h2>' +
+    (data.dropbox.length
+      ? `<table><tr><th>Label</th><th>Account</th><th>Health</th><th>Last verified</th></tr>${data.dropbox.map((a) => `<tr><td>${esc(a.label)}</td><td class="muted">${esc(a.display_name || a.account_id || '—')}</td><td class="${a.health === 'healthy' ? 'ok' : 'err'}">${esc(a.health)}</td><td class="muted">${esc(a.last_verified_at || 'never')}</td></tr>`).join('')}</table>`
+      : '<p class="muted">No Dropbox accounts connected.</p>') +
+    '<h2 style="margin-top:16px">Recent errors</h2>' +
+    (data.errors.length
+      ? `<table><tr><th>Category</th><th>Message</th><th>When</th></tr>${data.errors.map((e) => `<tr><td>${esc(e.category)}</td><td>${esc(e.message)}</td><td class="muted">${esc(e.created_at)}</td></tr>`).join('')}</table>`
+      : '<p class="muted">No errors recorded.</p>') +
+    '</div>';
 }
+
+async function loadDrafts() {
+  const data = await api('/api/admin/drafts?limit=50');
+  $('#draftList').innerHTML = data.drafts.length
+    ? `<table><tr><th>Title</th><th>Artist</th><th>Status</th><th>Created</th><th></th></tr>${data.drafts
+        .map((d) => {
+          const f = (d.metadata && d.metadata.fields) || {};
+          const title = (f.title && f.title.value) || '—';
+          const artist = (f.artist && f.artist.value) || '—';
+          return `<tr><td>${esc(title)}</td><td>${esc(artist)}</td><td>${esc(d.status)}${d.failure_reason ? ` <span class="err" title="${esc(d.failure_reason)}">!</span>` : ''}</td><td class="muted">${esc(d.created_at)}</td>
+          <td class="row"><a class="act" href="${esc(API + '/api/admin/drafts/' + d.id + '/preview')}" target="_blank" rel="noopener">Preview</a>${d.status === 'awaiting_review' ? `<button class="act" data-approve="${esc(d.id)}">Approve</button>` : ''}<button class="act danger" data-discard="${esc(d.id)}">Discard</button></td></tr>`;
+        })
+        .join('')}</table>`
+    : '<p class="muted">No drafts awaiting review.</p>';
+}
+
+$('#draftList').addEventListener('click', async (e) => {
+  const btn = e.target.closest('button');
+  if (!btn) return;
+  if (btn.dataset.approve) {
+    await api(`/api/admin/drafts/${btn.dataset.approve}/approve`, { method: 'POST' });
+    return loadDrafts();
+  }
+  if (btn.dataset.discard) {
+    if (!confirm('Discard this draft? Its stored Dropbox files will be deleted.')) return;
+    await api(`/api/admin/drafts/${btn.dataset.discard}/discard`, { method: 'POST' });
+    return loadDrafts();
+  }
+});
+
+$('#uploadForm').addEventListener('submit', async (e) => {
+  e.preventDefault();
+  const file = $('#upFile').files[0];
+  const msg = $('#uploadMsg');
+  if (!file) {
+    msg.textContent = 'Choose an audio file first.';
+    return;
+  }
+  msg.textContent = 'Uploading…';
+  const csrf = cookie('sonora_csrf') || state.csrf;
+  const headers = {
+    // Header values are ByteStrings: non-ASCII names/titles are
+    // percent-encoded here and decoded server-side.
+    'x-file-name': encodeURIComponent(file.name),
+    'x-content-type': file.type || 'application/octet-stream',
+  };
+  if (csrf) headers['x-csrf-token'] = csrf;
+  const title = $('#upTitle').value.trim();
+  const artist = $('#upArtist').value.trim();
+  if (title) headers['x-title'] = encodeURIComponent(title);
+  if (artist) headers['x-artist'] = encodeURIComponent(artist);
+  try {
+    const res = await fetch(API + '/api/admin/uploads', { method: 'POST', credentials: 'include', headers, body: file });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) throw new Error(data?.error?.message || `HTTP ${res.status}`);
+    msg.textContent = `Uploaded ${data.filename} (${(data.size_bytes / 1048576).toFixed(1)} MB). Draft created — review it in Drafts.`;
+    $('#uploadForm').reset();
+  } catch (err) {
+    msg.textContent = `Upload failed: ${err.message}`;
+  }
+});
 
 async function loadTracks() {
   const q = encodeURIComponent($('#q').value || '');
@@ -253,8 +335,8 @@ $('#dbxList').addEventListener('click', async (e) => {
     return loadDropbox();
   }
   if (btn.dataset.disconnect) {
-    if (!confirm('Disconnect this account? Stored refresh tokens are invalidated.')) return;
-    await api(`/api/admin/dropbox/accounts/${btn.dataset.disconnect}`, { method: 'DELETE' });
+    if (!confirm('Disconnect this account? Stored tokens are invalidated. Files already stored in Dropbox are NOT deleted.')) return;
+    await api(`/api/admin/dropbox/accounts/${btn.dataset.disconnect}/disconnect`, { method: 'POST' });
     return loadDropbox();
   }
 });

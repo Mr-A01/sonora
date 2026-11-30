@@ -69,7 +69,7 @@ catalog therefore stays empty. This behaviour is preserved, not changed.
 │   ├── src/jobs/           import.js (pipeline), cleanup.js (deletion)
 │   ├── src/db/jobs.js      durable job store (claim/finish/fail)
 │   ├── src/lib/            http.js, auth.js, crypto.js, ids.js
-│   ├── migrations/         0001_init.sql (D1 schema)
+│   ├── migrations/         0001_init.sql + 0002_dropbox_only.sql + 0003_drafts.sql + 0004_direct_upload_drafts.sql (D1 schema)
 │   ├── tests/              node:test suites + harness.js (D1 shim) + fixtures.js
 │   ├── public/admin/       admin SPA (index.html, admin.js) — served by Worker
 │   ├── .dev.vars.example   local secret/variable template (placeholders only)
@@ -105,7 +105,7 @@ catalog therefore stays empty. This behaviour is preserved, not changed.
 | Storage consistency | `src/services/storage.js`, table `track_storage` |
 | Dropbox accounts | `src/services/dropbox.js`, table `dropbox_accounts` |
 | Diagnostics | `src/routes/health.js` |
-| Schema | `cloud/worker/migrations/0001_init.sql` |
+| Schema | `cloud/worker/migrations/*.sql` |
 | Deploy/config | `cloud/worker/wrangler.jsonc`, `OPERATIONS.md` |
 
 ## 4. Invariants that must not be broken
@@ -121,7 +121,7 @@ catalog therefore stays empty. This behaviour is preserved, not changed.
    `tracks(telegram_chat_id, telegram_message_id)` (UNIQUE),
    `track_storage(track_id, provider, object_key)` (PK) and job leases make
    at-least-once delivery safe. Do not weaken these constraints.
-5. **Publish only when required storage is `stored`** (`allStored(db, id, ['r2'])`)
+5. **Publish only when required storage is `stored`** (`allStored(db, id, ['audio'])`)
    and title, artist, and a non-null duration exist.
 6. **Unknown duration is `NULL`, never `0`.** Such tracks stay `needs_review`.
 7. **Sources are allowlist-only.** A Telegram chat can import music only after an
@@ -132,17 +132,24 @@ catalog therefore stays empty. This behaviour is preserved, not changed.
    repeats `AND enabled = 1`, so a concurrent disable cannot start an import.
    The webhook never enrolls a chat on its own and makes no Telegram API call for
    source discovery.
-8. **Lyrics timing is immutable.** Cleanup models return text per segment id;
+8. **Drafts never auto-publish.** An owner DM creates a `drafts` row that
+   waits in `awaiting_review` until the owner presses Approve; only then
+   does the track become `ready`. The owner allowlist is
+   `TELEGRAM_OWNER_IDS` and fails closed when unset or malformed.
+   Callback data is never trusted: re-fetch the draft, re-check
+   ownership and state. Provenance labels are facts: `ai-suggested`
+   appears only when an AI suggestion actually exists.
+9. **Lyrics timing is immutable.** Cleanup models return text per segment id;
    timings are merged back from the original transcription. Plain lyrics are
    never presented as synchronized.
-9. **`manual_override = 1` blocks automated lyric writes** (enforced by the
+10. **`manual_override = 1` blocks automated lyric writes** (enforced by the
    `ON CONFLICT ... WHERE lyrics.manual_override = 0` clause).
-10. **Model IDs are configuration** (`CF_WHISPER_MODEL`, `CLEANUP_MODEL`,
+11. **Model IDs are configuration** (`CF_WHISPER_MODEL`, `CLEANUP_MODEL`,
     `METADATA_MODEL`), not code constants. Defaults live in `src/services/ai.js`.
-11. **Audio content types come from one place**: `detectAudioExtension()` +
+12. **Audio content types come from one place**: `detectAudioExtension()` +
     `audioContentType()` in `src/services/audio.js`. Never hard-code a content
     type at an upload site.
-12. **Secrets never enter responses, logs, or the repo.** Health output is
+13. **Secrets never enter responses, logs, or the repo.** Health output is
     secret-free by design and asserted by a test.
 13. **Admin auth is server-side**: HttpOnly session cookie, hashed tokens in D1,
     CSRF double-submit bound to the session row, origin allowlist.
@@ -159,14 +166,14 @@ catalog therefore stays empty. This behaviour is preserved, not changed.
   "tracks": [
     {
       "id": "uuid",
-      "file": "<MEDIA_BASE_URL>/audio/<id>.mp3",
+      "file": "<PUBLIC_WORKER_URL>/api/media/<id>",
       "title": "…",
       "artist": "…",
       "album": "…",
       "year": 2026,
       "genre": "…",
       "duration": "3:20",
-      "cover": "<MEDIA_BASE_URL>/covers/<id>.jpg | null"
+      "cover": "<PUBLIC_WORKER_URL>/api/media/<id>/cover | null"
     }
   ]
 }
@@ -198,10 +205,10 @@ verification.
 
 ## 7. Security and data-integrity rules
 
-- Never commit `.dev.vars`, real tokens, R2 objects, or D1 dumps.
+- Never commit `.dev.vars`, real tokens, stored media files, or D1 dumps.
 - Never log tokens; `logError`/`console.error` payloads are category+message only.
 - Dropping or reordering tracks in Git is fine; **do not** delete
-  `audio/manifest.json` entries or R2/D1 data as part of a refactor.
+  `audio/manifest.json` entries or stored media/D1 data as part of a refactor.
 - Deletion is idempotent and asynchronous; a row in `status='deleting'` is not
   deleted. Cleanup retries come from the cron and the admin Retry action.
 - Any schema change needs a new numbered migration; never edit
@@ -225,17 +232,23 @@ verification.
   playback, DSP and PWA behaviour were verified only by static checks,
   unit tests and HTTP smoke tests in this environment — no browser run
   was available, so console/visual playback verification is still open.
-- Duration probing covers MP3 and FLAC only. M4A, OGG/Opus, and WAV are accepted
-  and stored with the correct content type, but resolve to `duration: null` and
-  therefore `needs_review` unless Telegram reported a duration. OGG/Opus
-  granule parsing is **not** implemented.
+- Duration probing covers MP3, FLAC, M4A, OGG/Opus, and WAV (frame walk,
+  STREAMINFO, `mvhd`, last-page granule position, and data size / byte rate).
+  Unparseable containers resolve to `duration: null` and therefore
+  `needs_review` unless Telegram reported a duration. Tag extraction covers
+  ID3v2, FLAC, M4A/MP4, OGG Vorbis/Opus, and WAV; cover art must be
+  JPEG/PNG verified by magic bytes, ≤ 512 KiB and ≤ 4000 px per side.
 - `TRANSCRIBE_ON_IMPORT` is opt-out (`false` disables automatic transcription).
   Embedded SYLT/USLT lyrics are still extracted when it is `false`. Unidentified
   containers (`bin`) are never sent to Whisper.
-- Telegram Bot API downloads are capped at 20 MB; no chunking is implemented.
+- Telegram Bot API downloads are capped at 20 MB; files over the cap are
+  refused and owners are pointed at the admin direct-upload page
+  (`/admin/`, up to 100 MiB, streamed via Dropbox upload sessions).
 - Dropbox quota data is only refreshed when an account health check runs, so
   `pickAccount` can select an account whose stored quota is stale.
-- Health `dropbox` check reads stored health rows; it does not call Dropbox.
+- Health `dropbox` check verifies each enabled account live via
+  `checkAccount` (refreshing quota and identity); disabled accounts are
+  reported as disabled without a network call.
 
 ## 9. Documentation duties
 

@@ -3,9 +3,11 @@ import { handleWebhook } from './routes/telegram.js';
 import { handleAdmin, handleDropboxCallback } from './routes/admin.js';
 import { getManifest, getLyrics } from './routes/public.js';
 import { serveMedia } from './routes/media.js';
+import { handleSignedPreview } from './routes/preview.js';
 import { healthz } from './routes/health.js';
 import { claimJob, finishJob, failJob } from './db/jobs.js';
 import { importTrack } from './jobs/import.js';
+import { processDraft } from './jobs/draftImport.js';
 import { cleanupTrack } from './jobs/cleanup.js';
 
 export default {
@@ -38,8 +40,16 @@ export default {
         return withCors(await getLyrics(env, lyricsMatch[1]));
       }
 
-      if (path.startsWith('/media/') && (method === 'GET' || method === 'HEAD')) {
-        return await serveMedia(request, env, path.slice('/media/'.length));
+      const mediaMatch = path.match(/^\/api\/media\/([A-Za-z0-9-]+)(?:\/(cover))?$/);
+      if (mediaMatch && (method === 'GET' || method === 'HEAD')) {
+        return withCors(await serveMedia(request, env, mediaMatch[1], mediaMatch[2] ? 'cover' : 'audio'));
+      }
+
+      // Signed draft preview: HMAC-verified, 1-hour links for the owning
+      // Telegram user. No session; the signature is the credential.
+      const previewMatch = path.match(/^\/api\/preview\/([A-Za-z0-9-]+)(?:\/(cover))?$/);
+      if (previewMatch && (method === 'GET' || method === 'HEAD')) {
+        return withCors(await handleSignedPreview(request, env, previewMatch[1], previewMatch[2] ? 'cover' : 'audio'));
       }
 
       if (path === '/api/health' && method === 'GET') {
@@ -58,6 +68,10 @@ export default {
       return fail(404, 'not_found', 'no such route');
     } catch (err) {
       console.error(JSON.stringify({ category: 'unhandled', path, message: String(err.message).slice(0, 300) }));
+      // readJson raises with a status for client payload errors; surface
+      // those as 4xx instead of masking them as internal errors.
+      if (err.status === 400) return withCors(fail(400, 'bad_request', 'invalid JSON'));
+      if (err.status === 413) return withCors(fail(413, 'payload_too_large', 'payload too large'));
       return withCors(fail(500, 'internal_error', 'internal error'));
     }
   },
@@ -83,7 +97,15 @@ export default {
       try {
         let result = { ok: true };
         if (job.type === 'import') {
-          result = await importTrack(env, job.track_id, job.payload ? JSON.parse(job.payload) : {});
+          const payload = job.payload ? JSON.parse(job.payload) : {};
+          // Draft jobs carry only { draft_id }: the draft state machine in
+          // D1 decides what (if anything) still needs doing, so a
+          // redelivered job is safe. Channel jobs carry { ext } and a
+          // track_id, as before.
+          result =
+            payload.draft_id != null
+              ? await processDraft(env, payload.draft_id, payload)
+              : await importTrack(env, job.track_id, payload);
         } else if (job.type === 'cleanup' || job.type === 'repair') {
           result = await cleanupTrack(env, job.track_id);
         }

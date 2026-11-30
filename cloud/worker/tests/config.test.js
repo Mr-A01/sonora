@@ -42,3 +42,34 @@ test('queue consumer and DLQ stay configured', () => {
   assert.equal(consumer?.queue, 'sonora-import');
   assert.ok(consumer?.dead_letter_queue, 'a dead letter queue must be configured');
 });
+
+test('storage is Dropbox-only: no R2 binding, no storage URL var, real D1 id', () => {
+  const config = readConfig();
+  assert.equal(config.r2_buckets, undefined, 'the R2 binding must be removed');
+  assert.equal(config.d1_databases?.[0]?.database_id, '02a45d0a-e930-4d7a-95ed-d5ca77922d71');
+  assert.equal(config.d1_databases?.[0]?.database_name, 'sonora-cloud');
+  assert.equal(config.vars?.MEDIA_BASE_URL, undefined, 'MEDIA_BASE_URL must be removed');
+  for (const key of Object.keys(config.vars || {})) {
+    assert.ok(!/r2/i.test(key), `no R2-related var may remain: ${key}`);
+  }
+  const raw = readFileSync(join(workerDir, 'wrangler.jsonc'), 'utf8');
+  assert.ok(!raw.includes('sonora-media'), 'the R2 bucket name must not remain in config');
+});
+
+test('Dropbox-only migration exists and restricts the provider CHECK', () => {
+  assert.ok(existsSync(join(workerDir, 'migrations', '0002_dropbox_only.sql')));
+  const sql = readFileSync(join(workerDir, 'migrations', '0002_dropbox_only.sql'), 'utf8');
+  assert.match(sql, /CHECK \(provider IN \('dropbox'\)\)/);
+  assert.match(sql, /object_type/);
+  assert.match(sql, /dropbox_cover_account_id/);
+  assert.match(sql, /dropbox_cover_path/);
+  assert.match(sql, /last_verified_at/);
+});
+
+test('direct-upload migration exists and widens only the drafts source CHECK', () => {
+  assert.ok(existsSync(join(workerDir, 'migrations', '0004_direct_upload_drafts.sql')));
+  const sql = readFileSync(join(workerDir, 'migrations', '0004_direct_upload_drafts.sql'), 'utf8');
+  assert.match(sql, /CHECK \(source IN \('telegram_dm', 'direct_upload'\)\)/);
+  assert.match(sql, /CREATE INDEX idx_drafts_status/);
+  assert.match(sql, /CREATE INDEX idx_drafts_pending_edit/);
+});
