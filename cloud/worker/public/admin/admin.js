@@ -365,8 +365,18 @@ function renderHealth(title, data) {
   $('#healthOut').innerHTML = `<pre class="muted">${esc(JSON.stringify(data, null, 2))}</pre>`;
 }
 
-$('#runHealth').addEventListener('click', async () => renderHealth('Health', await api('/api/admin/health')));
-$('#testTg').addEventListener('click', async () => renderHealth('Telegram', await api('/api/admin/telegram/test', { method: 'POST' })));
-$('#setHook').addEventListener('click', async () => renderHealth('Webhook', await api('/api/admin/telegram/webhook', { method: 'POST' })));
+async function runHealthAction(title, path, options) {
+  try {
+    renderHealth(title, await api(path, options));
+  } catch (err) {
+    $('#healthOut').innerHTML =
+      `<p class="err">${esc(title)} failed: ${esc(err.message || err)}${err.status ? ` (HTTP ${err.status})` : ''}` +
+      `${err.status === 401 ? ' Your session may have expired — log out and log in again.' : ''}</p>`;
+  }
+}
+
+$('#runHealth').addEventListener('click', () => runHealthAction('Health', '/api/admin/health'));
+$('#testTg').addEventListener('click', () => runHealthAction('Telegram', '/api/admin/telegram/test', { method: 'POST' }));
+$('#setHook').addEventListener('click', () => runHealthAction('Webhook', '/api/admin/telegram/webhook', { method: 'POST' }));
 
 boot();
