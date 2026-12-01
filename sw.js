@@ -1,6 +1,6 @@
 /* SONORA service worker — app-shell cache only.
    Caches: HTML/CSS/JS/manifest/icons. Never caches audio
-   (/media/*, audio/*, object URLs), admin responses, or any
+   (/media/*, audio/*, object URLs) or any
    /api/* response body beyond the manifest fallback below.
    Media requests are explicitly passed through untouched so
    HTTP Range / partial responses keep working. */
@@ -36,9 +36,6 @@ function isMediaRequest(url) {
     url.pathname.indexOf('/audio/') >= 0 ||
     /\.(mp3|m4a|ogg|opus|flac|wav|aac)$/i.test(url.pathname);
 }
-function isAdminRequest(url) {
-  return url.pathname.indexOf('/admin') >= 0 || url.pathname.indexOf('/api/admin/') >= 0;
-}
 function isShellRequest(url) {
   var base = (typeof self !== 'undefined' && self.registration && self.registration.scope) ||
     (typeof self !== 'undefined' && self.location && self.location.href) || '/';
@@ -52,8 +49,8 @@ self.addEventListener('fetch', function (event) {
   var url = new URL(req.url);
   /* Same-origin only. Cross-origin fonts/images pass through. */
   if (url.origin !== self.location.origin) return;
-  /* Never intercept media (Range-safe) or admin traffic. */
-  if (isMediaRequest(url) || isAdminRequest(url)) return;
+  /* Never intercept media (Range-safe). */
+  if (isMediaRequest(url)) return;
   /* Catalog API: network-first; on failure fall back to the
      static manifest, which the player already treats as the
      offline fallback. Never serve a stale catalog silently

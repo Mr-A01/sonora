@@ -9,7 +9,7 @@
  * and the signature covers `draftId:ownerId:exp` where ownerId is the
  * draft's owner_id read from D1 at verification time — never a
  * client-supplied value. Verification failures, expired links,
- * published/discarded drafts, and direct-upload (admin-only) drafts
+ * published/discarded drafts, and legacy direct-upload drafts
  * all answer the same generic 404, so a forged link leaks nothing
  * about which drafts exist.
  *
@@ -58,7 +58,7 @@ export async function createDraftPreviewUrl(env, draft, ownerId, { nowSeconds = 
   const draftId = draft?.id;
   if (!draftId) throw new Error('a draft id is required to create a preview URL');
   if (draft.source === 'direct_upload') {
-    throw new Error('direct-upload drafts are admin-only and have no Telegram preview URL');
+    throw new Error('direct-upload drafts have no Telegram preview URL');
   }
   const owner = String(ownerId ?? draft.owner_id);
   if (!owner) throw new Error('a draft owner id is required to create a preview URL');

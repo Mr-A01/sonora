@@ -2,7 +2,7 @@
  * Signed draft preview: GET /api/preview/{draftId}[ /cover ]?exp=&sig=.
  * No session, no Telegram call — the HMAC signature is the credential,
  * and it expires after at most one hour. Every failure (missing draft,
- * bad/expired signature, published/discarded draft, admin-only draft,
+ * bad/expired signature, published/discarded draft, legacy direct-upload draft,
  * no stored object) returns the same generic 404 so an attacker cannot
  * enumerate drafts or distinguish a missing draft from a forbidden one.
  * Streaming itself is the shared streamStoredObject core, identical in
@@ -24,7 +24,7 @@ export async function handleSignedPreview(request, env, draftId, kind = 'audio')
   const draft = await getDraft(env.DB, draftId);
   // Order matters for enumeration resistance: the signature is checked
   // against the D1 owner before anything about the draft is revealed,
-  // and direct-upload drafts are never reachable here at all.
+  // and legacy direct-upload drafts are never reachable here at all.
   const sigOk = await verifyDraftPreviewUrl(env, draft, {
     exp: url.searchParams.get('exp'),
     sig: url.searchParams.get('sig'),

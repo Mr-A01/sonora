@@ -237,6 +237,7 @@ test('preview shows extracted provenance from tags and filename fallback', async
     assert.match(text, /Album: Northern Lights \(extracted\)/);
     assert.match(text, /Duration: 3:20/);
     assert.match(text, /Cover: present/);
+    assert.doesNotMatch(text, /Lyrics:/, 'no lyrics are extracted or shown');
     assert.match(text, /nothing is published automatically/i);
     // Callback data carries ids and actions only, never metadata values.
     // (The keyboard also carries a signed Preview audio url button; only
@@ -251,7 +252,6 @@ test('preview shows extracted provenance from tags and filename fallback', async
       [
         `sonora:${draft.id}:approve`,
         `sonora:${draft.id}:discard`,
-        `sonora:${draft.id}:edit_lyrics`,
         `sonora:${draft.id}:edit_meta`,
       ].sort()
     );
@@ -333,22 +333,24 @@ test('metadata edit flow: field keyboard, NFC normalization, user-confirmed prov
   }
 });
 
-test('lyrics edit stores Persian text with newlines; invalid edits are rejected; /cancel clears', async () => {
+test('edit_lyrics callback is unknown and changes nothing', async () => {
   const { env, stub, draft } = await driveToReview({ bytes: makeMp3({ seconds: 200 }) });
   try {
     const draftId = draft.id;
     await worker.fetch(webhookRequest(callbackUpdate({ updateId: 60, data: `sonora:${draftId}:edit_lyrics` })), env);
-    const applied = await (
-      await worker.fetch(
-        webhookRequest(dmTextUpdate({ updateId: 61, messageId: 21, text: 'سلام دنیا\nخط دوم' })),
-        env
-      )
-    ).json();
-    assert.equal(applied.edit, 'applied');
-    const afterLyrics = await getDraft(env.DB, draftId);
-    assert.equal(afterLyrics.lyrics, 'سلام دنیا\nخط دوم');
-    assert.match(JSON.parse(afterLyrics.metadata_json).lyrics_present.toString(), /true/);
+    const answers = sentMessages(stub, '/answerCallbackQuery').map((r) => r.body.text);
+    assert.ok(answers.includes('Not available.'));
+    assert.equal((await getDraft(env.DB, draftId)).status, 'awaiting_review');
+    assert.equal((await getDraft(env.DB, draftId)).lyrics, null);
+  } finally {
+    stub.restore();
+  }
+});
 
+test('invalid edits are rejected and /cancel clears the pending edit', async () => {
+  const { env, stub, draft } = await driveToReview({ bytes: makeMp3({ seconds: 200 }) });
+  try {
+    const draftId = draft.id;
     // Invalid edit: blank title is rejected and pending_edit stays set.
     await worker.fetch(
       webhookRequest(callbackUpdate({ updateId: 62, data: `sonora:${draftId}:edit_field:title` })),
@@ -408,7 +410,6 @@ test('validateEdit rejects control characters and over-long values', () => {
   assert.equal(validateEdit('title', 'a\u0007b').ok, false);
   assert.equal(validateEdit('genre', 'x'.repeat(81)).ok, false);
   assert.equal(validateEdit('genre', 'Rock').value, 'Rock');
-  assert.equal(validateEdit('lyrics', 'x'.repeat(20001)).ok, false);
   assert.equal(validateEdit('title', 'x'.repeat(201)).ok, false);
   assert.equal(validateEdit('year', '1800').ok, false);
   assert.equal(validateEdit('year', '').value, null);
@@ -442,22 +443,24 @@ test('oversized DM file fails the draft honestly and downloads nothing', async (
     assert.equal(sentMessages(stub, '/file/bot').length, 0, 'the file must not be downloaded');
     const replies = botTexts(stub, '/sendMessage');
     assert.ok(replies.some((t) => t.includes('20 MB')));
-    assert.ok(replies.some((t) => t.includes('/admin/')), 'the refusal must point at the direct-upload page');
+    assert.ok(replies.every((t) => !t.includes('/admin/') && !t.toLowerCase().includes('direct upload')), 'the refusal must not mention any admin/direct-upload path');
     assert.ok(replies.some((t) => t.includes('cannot deliver')), 'the Telegram limit itself must stay honest');
   } finally {
     stub.restore();
   }
 });
 
-test('preview-too-short audio fails in processing with an honest notice', async () => {
+test('short audio is accepted: no minimum-duration rejection in processing', async () => {
   const { stub, draft } = await driveToReview({
-    bytes: makeMp3({ seconds: 200 }),
+    bytes: makeMp3({ seconds: 30 }),
     updateOverrides: { duration: 30 },
   });
   try {
-    assert.equal(draft.status, 'failed');
-    assert.match(draft.failure_reason, /preview_too_short/);
-    assert.ok(botTexts(stub, '/sendMessage').some((t) => t.includes('30')));
+    assert.equal(draft.status, 'awaiting_review');
+    assert.equal(draft.failure_reason, null);
+    const previews = botTexts(stub, '/sendMessage').filter((t) => t.includes('Draft preview'));
+    assert.equal(previews.length, 1);
+    assert.match(previews[0], /Duration: 0:30/);
   } finally {
     stub.restore();
   }
@@ -548,7 +551,9 @@ test('approve is blocked while title or artist is missing', async () => {
     assert.equal(draft.status, 'awaiting_review');
     await worker.fetch(webhookRequest(callbackUpdate({ updateId: 110, data: `sonora:${draftId}:approve` })), env);
     const answers = sentMessages(stub, '/answerCallbackQuery').map((r) => r.body.text);
-    assert.ok(answers.some((t) => t.includes('artist')), 'the owner must be told what is missing');
+    assert.ok(answers.includes('Publishing…'), 'the callback is answered before publishing work');
+    const notices = botTexts(stub, '/sendMessage');
+    assert.ok(notices.some((t) => t.includes('artist')), 'the owner must be told what is missing');
     assert.equal((await getDraft(env.DB, draftId)).status, 'awaiting_review');
     assert.equal((await env.DB.prepare('SELECT status FROM tracks WHERE id = ?').bind(draftId).first()).status, 'processing');
     const manifest = await (await worker.fetch(new Request('https://sonora.test/api/manifest.json'), env)).json();

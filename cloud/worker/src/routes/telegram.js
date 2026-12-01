@@ -1,22 +1,19 @@
 /**
- * Telegram webhook. Validates the secret token, durably records the update,
- * creates the job, enqueues an ID-only message, and returns 200 immediately.
- * No audio bytes ever enter the Queue payload.
+ * Telegram webhook — the only management surface. Validates the secret
+ * token, durably records the update, and returns 200 immediately. No
+ * audio bytes ever enter the Queue payload.
  *
- * Two intake paths share this webhook:
- * - Registered channels (existing behavior): source allowlist in D1,
- *   automatic import, no owner interaction.
- * - Owner DMs (draft workflow): TELEGRAM_OWNER_IDS allowlist, drafts that
- *   wait for an explicit approval in an inline-keyboard preview. Nothing
- *   auto-publishes; callback data is never trusted (the draft is re-fetched
- *   from D1 and ownership + state are re-checked on every callback).
+ * Only owner DMs are handled: audio creates a draft that waits for an
+ * explicit approval, and commands manage the library, queue, Dropbox,
+ * status, and errors. Non-private updates (groups, channels) are
+ * recorded as ignored and never answered. Non-owners get only a
+ * generic refusal, never library or draft detail.
  */
 import { json, fail } from '../lib/http.js';
 import { nowIso } from '../lib/ids.js';
-import { extractAudio, verifyWebhookSecret, telegram, TelegramError } from '../services/telegram.js';
-import { validatePublicWorkerUrl } from '../lib/origin.js';
+import { verifyWebhookSecret, telegram, TELEGRAM_DOWNLOAD_LIMIT_BYTES } from '../services/telegram.js';
 import { enqueueJob } from '../db/jobs.js';
-import { detectAudioExtension, PREVIEW_MAX_SECONDS } from '../services/audio.js';
+import { detectAudioExtension } from '../services/audio.js';
 import { isOwner } from '../services/owner.js';
 import {
   createDraft,
@@ -35,22 +32,45 @@ import {
   parseCallbackData,
   validateEdit,
   FIELD_LABELS,
+  DRAFT_FIELDS,
 } from '../services/drafts.js';
 import { publishDraft, discardDraft } from '../jobs/draftImport.js';
+import { assignOwnerSequence } from '../jobs/ordering.js';
+import { recordError } from '../services/errors.js';
+import { healthReport } from './health.js';
+import { markDeleted } from '../jobs/cleanup.js';
+import {
+  checkAccount,
+  authorizeUrl,
+  disconnectAccount,
+  accountDisplayStatus,
+} from '../services/dropbox.js';
+import {
+  MAIN_MENU,
+  parseCommand,
+  paginate,
+  libraryRowText,
+  trackDetailsText,
+  queueRowText,
+  queueCallback,
+  parseQueueCallback,
+  libraryKeyboard,
+  queueKeyboard,
+  renderStatusText,
+  renderErrorsText,
+} from '../services/menus.js';
 
-export const MAX_IMPORT_BYTES = 20 * 1024 * 1024;
+/** Telegram Bot API getFile download ceiling; the single source of truth. */
+export const MAX_IMPORT_BYTES = TELEGRAM_DOWNLOAD_LIMIT_BYTES;
 
 const GENERIC_REFUSAL = 'This bot is private and does not accept messages from this account.';
-const HELP_TEXT =
-  'Send an audio file in this chat to create a draft. Drafts wait for your review: approve to publish, or edit metadata or lyrics first. Nothing is published automatically. Files over about 20 MB cannot be delivered by Telegram to the bot.';
-const TOO_LARGE_TEXT =
-  'This file is larger than about 20 MB, so Telegram cannot deliver it to the bot and it was not downloaded. ' +
-  'Upload it in a browser instead: open the admin panel at /admin/ and use the direct upload form there (up to 100 MB). Telegram itself cannot deliver files over 20 MB.';
-
-function previewThreshold(env) {
-  const configured = Number(env.PREVIEW_MAX_SECONDS);
-  return Number.isFinite(configured) && configured > 0 ? configured : PREVIEW_MAX_SECONDS;
-}
+export const HELP_TEXT =
+  'Send an audio file in this chat to create a draft. Drafts wait for your review: approve to publish, or edit metadata first. Nothing is published automatically. Files over about 20 MB cannot be delivered by Telegram to the bot.\n\n' +
+  'Commands: /library (published tracks), /queue (drafts), /dropbox (storage), /status (health), /errors (recent errors), /cancel (stop editing).';
+export const TOO_LARGE_TEXT =
+  'This file is larger than about 20 MB, so Telegram cannot deliver it to the bot and it was not downloaded. Telegram itself cannot deliver files over 20 MB.';
+const START_TEXT =
+  'Welcome to SONORA. Send an audio file here to create a draft for review, or use the menu below to manage the library, drafts, and storage. Nothing is published without your approval.';
 
 /** Best-effort Telegram send: a failed send never fails the webhook. */
 async function replyText(env, chatId, text, replyMarkup = null) {
@@ -72,6 +92,15 @@ async function answerQuery(env, queryId, text) {
   }
 }
 
+/** Best-effort error recording for webhook queue-send failures. */
+async function recordQueueSendFailure(db, jobId, message) {
+  try {
+    await recordError(db, { code: null, category: 'queue_send_failed', stage: 'queue', trackId: null, message: `job ${jobId}: ${message}` });
+  } catch {
+    // Never throw.
+  }
+}
+
 /** Replaces the preview message; returns false when there is nothing to edit. */
 async function editPreviewMessage(env, draft, text, keyboard) {
   if (!draft?.preview_message_id || !draft?.telegram_chat_id) return false;
@@ -82,6 +111,18 @@ async function editPreviewMessage(env, draft, text, keyboard) {
     return true;
   } catch (err) {
     console.error(JSON.stringify({ category: 'telegram_edit_failed', message: String(err.message).slice(0, 200) }));
+    return false;
+  }
+}
+
+async function editCallbackMessage(env, cq, text, keyboard) {
+  const chatId = cq.message?.chat?.id;
+  const messageId = cq.message?.message_id;
+  if (!chatId || !messageId) return false;
+  try {
+    await telegram.editMessageText(env, chatId, messageId, text, { replyMarkup: keyboard });
+    return true;
+  } catch {
     return false;
   }
 }
@@ -110,111 +151,22 @@ export async function handleWebhook(request, env) {
     .run();
   if (inserted.meta.changes === 0) return json({ ok: true, duplicate: true });
 
-  // Owner callbacks never touch the channel pipeline.
+  // Owner callbacks never touch any other path.
   if (update.callback_query) {
     await handleCallbackQuery(env, update);
     await markUpdate(db, update.update_id, 'callback_handled');
     return json({ ok: true });
   }
 
-  // Private chats are the draft workflow, never channel ingestion.
+  // Private chats are the draft workflow. Everything else (groups,
+  // channels, edited messages, ...) is recorded as ignored and gets
+  // NO Telegram reply.
   const message = update.message;
   if (message && message.chat?.type === 'private') {
     return handleDirectMessage(env, update, message);
   }
-
-  const audio = extractAudio(update);
-  if (!audio) {
-    await markUpdate(db, update.update_id, 'ignored');
-    return json({ ok: true, ignored: true });
-  }
-
-  // Source access is enforced from D1, the authoritative state, before any track
-  // row exists. Unknown chats are NOT auto-enrolled: a chat becomes importable
-  // only after an administrator registers it via POST /api/admin/sources.
-  const source = await findSource(db, audio.chatId);
-  if (!source) {
-    await markUpdate(db, update.update_id, 'source_unknown');
-    return json({ ok: true, ignored: 'source_unknown' });
-  }
-  if (!source.enabled) {
-    await markUpdate(db, update.update_id, 'source_disabled');
-    return json({ ok: true, ignored: 'source_disabled' });
-  }
-
-  if (audio.fileSize && audio.fileSize > MAX_IMPORT_BYTES) {
-    await recordRejection(db, audio, 'file_too_large', `file is ${audio.fileSize} bytes; Telegram Bot API caps downloads at 20 MB`);
-    return json({ ok: true, rejected: 'file_too_large' });
-  }
-  if (audio.durationSeconds != null && audio.durationSeconds <= previewThreshold(env)) {
-    await recordRejection(db, audio, 'preview_too_short', `duration ${audio.durationSeconds}s is at or below the ${previewThreshold(env)}s preview threshold`);
-    return json({ ok: true, rejected: 'preview_too_short' });
-  }
-
-  const ext = detectAudioExtension(audio.mimeType, audio.filename);
-
-  // Ordering is enforced with a durable per-source sequence, not Queue order.
-  // The `enabled = 1` predicate is repeated here so a disable that lands between
-  // the check above and this UPDATE still cannot start an import.
-  const seqRow = await db
-    .prepare('UPDATE sources SET last_sequence = last_sequence + 1, updated_at = ? WHERE id = ? AND enabled = 1 RETURNING last_sequence')
-    .bind(nowIso(), source.id)
-    .first();
-  if (!seqRow) {
-    await markUpdate(db, update.update_id, 'source_disabled');
-    return json({ ok: true, ignored: 'source_disabled' });
-  }
-
-  const trackId = crypto.randomUUID();
-  let track;
-  try {
-    track = await db
-      .prepare(
-        `INSERT INTO tracks (id, source_id, source_sequence, telegram_chat_id, telegram_message_id, status, source_metadata)
-         VALUES (?, ?, ?, ?, ?, 'pending', ?)
-         RETURNING id`
-      )
-      .bind(
-        trackId,
-        source.id,
-        seqRow.last_sequence,
-        audio.chatId,
-        audio.messageId,
-        JSON.stringify({
-          fileId: audio.fileId,
-          fileUniqueId: audio.fileUniqueId,
-          durationSeconds: audio.durationSeconds,
-          filename: audio.filename,
-          mimeType: audio.mimeType,
-          title: audio.title,
-          performer: audio.performer,
-          caption: audio.caption,
-        })
-      )
-      .first();
-  } catch (err) {
-    if (String(err.message).includes('UNIQUE')) {
-      await markUpdate(db, update.update_id, 'duplicate_track');
-      return json({ ok: true, duplicate: true });
-    }
-    throw err;
-  }
-
-  const jobId = await enqueueJob(db, {
-    type: 'import',
-    trackId: track.id,
-    payload: { ext },
-  });
-  await markUpdate(db, update.update_id, 'queued');
-
-  try {
-    await env.IMPORT_QUEUE.send({ jobId, trackId: track.id });
-  } catch (err) {
-    // The job row survives; the repair job re-enqueues anything stuck in 'queued'.
-    console.error(JSON.stringify({ category: 'queue_send_failed', jobId, message: String(err.message).slice(0, 200) }));
-    return json({ ok: true, queued: false, jobId });
-  }
-  return json({ ok: true, jobId });
+  await markUpdate(db, update.update_id, 'ignored');
+  return json({ ok: true, ignored: true });
 }
 
 /**
@@ -268,7 +220,7 @@ async function handleDirectMessage(env, update, message) {
     return handleOwnerText(env, update, message, fromId, message.text);
   }
 
-  await replyText(env, chatId, HELP_TEXT);
+  await replyText(env, chatId, HELP_TEXT, MAIN_MENU);
   await markUpdate(db, update.update_id, 'ignored');
   return json({ ok: true, help: true });
 }
@@ -295,12 +247,15 @@ async function createDraftFromDm(env, update, message, audio) {
     ext,
     cover_present: false,
     cover_mime: null,
-    lyrics_present: false,
-    lyrics_format: null,
-    lyrics_source: null,
     telegram_title: audio.title,
     telegram_performer: audio.performer,
+    caption: message.caption ?? null,
   };
+
+  // The sequence is assigned atomically BEFORE enqueue so drafts from
+  // one owner are processed in arrival order (see jobs/ordering.js).
+  // A consumed number is never reused if creation then races.
+  const ownerSequence = await assignOwnerSequence(db, fromId);
 
   let draft;
   try {
@@ -311,6 +266,7 @@ async function createDraftFromDm(env, update, message, audio) {
       chatId,
       messageId: audio.messageId,
       idempotencyKey: `telegram:${update.update_id}`,
+      ownerSequence,
     });
   } catch (err) {
     if (String(err.message).includes('UNIQUE')) {
@@ -380,6 +336,7 @@ async function createDraftFromDm(env, update, message, audio) {
   } catch (err) {
     // The job row survives; the cron re-enqueues anything stuck in 'queued'.
     console.error(JSON.stringify({ category: 'queue_send_failed', jobId, message: String(err.message).slice(0, 200) }));
+    await recordQueueSendFailure(db, jobId, err.message);
     return json({ ok: true, queued: false, jobId, draftId });
   }
 
@@ -391,98 +348,306 @@ async function createDraftFromDm(env, update, message, audio) {
   return json({ ok: true, jobId, draftId });
 }
 
+async function getPendingTrackEdit(db, ownerId) {
+  return db
+    .prepare(
+      `SELECT * FROM pending_edits WHERE owner_id = ? ORDER BY created_at DESC LIMIT 1`
+    )
+    .bind(String(ownerId))
+    .first();
+}
+
 async function handleOwnerText(env, update, message, fromId, text) {
   const db = env.DB;
   const chatId = message.chat.id;
+  const parsed = parseCommand(text);
 
-  if (text.trim() === '/cancel') {
-    const pending = await getPendingEditDraft(db, chatId, fromId);
-    if (pending) {
-      await updateDraftFields(db, pending.id, { pending_edit: null });
-      await replyText(env, chatId, 'Editing cancelled.');
-      await markUpdate(db, update.update_id, 'edit_cancelled');
-      return json({ ok: true, edit: 'cancelled' });
+  // Commands always win over a pending edit value.
+  if (parsed) {
+    const { command, arg } = parsed;
+    if (command === '/cancel') {
+      const hadDraft = await getPendingEditDraft(db, chatId, fromId);
+      const hadTrack = await getPendingTrackEdit(db, fromId);
+      await db.prepare('DELETE FROM pending_edits WHERE owner_id = ?').bind(String(fromId)).run();
+      if (hadDraft) await updateDraftFields(db, hadDraft.id, { pending_edit: null });
+      if (hadDraft || hadTrack) {
+        await replyText(env, chatId, 'Editing cancelled.');
+        await markUpdate(db, update.update_id, 'edit_cancelled');
+        return json({ ok: true, edit: 'cancelled' });
+      }
+      await replyText(env, chatId, HELP_TEXT, MAIN_MENU);
+      await markUpdate(db, update.update_id, 'ignored');
+      return json({ ok: true, help: true });
     }
-    await replyText(env, chatId, HELP_TEXT);
-    await markUpdate(db, update.update_id, 'ignored');
-    return json({ ok: true, help: true });
+    if (command === '/start') {
+      await replyText(env, chatId, START_TEXT, MAIN_MENU);
+      await markUpdate(db, update.update_id, 'start');
+      return json({ ok: true, start: true });
+    }
+    if (command === '/help') {
+      await replyText(env, chatId, HELP_TEXT, MAIN_MENU);
+      await markUpdate(db, update.update_id, 'help');
+      return json({ ok: true, help: true });
+    }
+    if (command === '/library') return handleLibraryCommand(env, update, chatId, fromId, arg, 0);
+    if (command === '/queue') return handleQueueCommand(env, update, chatId, fromId, 0);
+    if (command === '/status') return handleStatusCommand(env, update, chatId);
+    if (command === '/errors') return handleErrorsCommand(env, update, chatId);
+    if (command === '/dropbox') return handleDropboxCommand(env, update, chatId, fromId);
   }
 
+  // A pending draft metadata edit consumes the next non-command text.
   const pending = await getPendingEditDraft(db, chatId, fromId);
-  if (!pending) {
-    await replyText(env, chatId, HELP_TEXT);
-    await markUpdate(db, update.update_id, 'ignored');
-    return json({ ok: true, help: true });
+  if (pending) {
+    const field = pending.pending_edit;
+    const check = validateEdit(field, text);
+    if (!check.ok) {
+      await replyText(
+        env,
+        chatId,
+        `That value was not accepted: ${check.error}. Send a new value, or /cancel to stop editing.`
+      );
+      await markUpdate(db, update.update_id, 'edit_rejected');
+      return json({ ok: true, edit: 'rejected' });
+    }
+    const meta = applyEditToMetadata(parseDraftMetadata(pending), field, check.value);
+    await updateDraftFields(db, pending.id, {
+      metadata_json: JSON.stringify(meta),
+      pending_edit: null,
+    });
+    const updated = await getDraft(db, pending.id);
+    const rendered = await editPreviewMessage(env, updated, buildPreviewText(updated), previewKeyboard(updated.id));
+    if (!rendered) {
+      await replyText(env, chatId, buildPreviewText(updated), previewKeyboard(updated.id));
+    }
+    await markUpdate(db, update.update_id, 'edit_applied');
+    return json({ ok: true, edit: 'applied', draftId: pending.id });
   }
 
-  const field = pending.pending_edit;
-  const check = validateEdit(field, text);
-  if (!check.ok) {
-    await replyText(
-      env,
-      chatId,
-      `That value was not accepted: ${check.error}. Send a new value, or /cancel to stop editing.`
+  // A pending published-track edit consumes the next non-command text.
+  const trackEdit = await getPendingTrackEdit(db, fromId);
+  if (trackEdit) {
+    const check = validateEdit(trackEdit.field, text);
+    if (!check.ok) {
+      await replyText(
+        env,
+        chatId,
+        `That value was not accepted: ${check.error}. Send a new value, or /cancel to stop editing.`
+      );
+      await markUpdate(db, update.update_id, 'edit_rejected');
+      return json({ ok: true, edit: 'rejected' });
+    }
+    const track = await db
+      .prepare(`SELECT * FROM tracks WHERE id = ? AND status = 'ready' AND deleted_at IS NULL`)
+      .bind(trackEdit.track_id)
+      .first();
+    await db.prepare('DELETE FROM pending_edits WHERE id = ?').bind(trackEdit.id).run();
+    if (!track) {
+      await replyText(env, chatId, 'That track is no longer available.');
+      await markUpdate(db, update.update_id, 'edit_rejected');
+      return json({ ok: true, edit: 'rejected' });
+    }
+    await db
+      .prepare(`UPDATE tracks SET ${trackEdit.field} = ?, updated_at = ? WHERE id = ?`)
+      .bind(check.value, nowIso(), trackEdit.track_id)
+      .run();
+    const updated = await db.prepare('SELECT * FROM tracks WHERE id = ?').bind(trackEdit.track_id).first();
+    await replyText(env, chatId, `Updated ${FIELD_LABELS[trackEdit.field].toLowerCase()}.\n\n${trackDetailsText(updated)}`);
+    await markUpdate(db, update.update_id, 'edit_applied');
+    return json({ ok: true, edit: 'applied', trackId: trackEdit.track_id });
+  }
+
+  await replyText(env, chatId, HELP_TEXT, MAIN_MENU);
+  await markUpdate(db, update.update_id, 'ignored');
+  return json({ ok: true, help: true });
+}
+
+async function handleLibraryCommand(env, update, chatId, ownerId, query, page) {
+  const db = env.DB;
+  if (query) {
+    // Search mode: first 10 matches on title/artist/album, no pagination.
+    const like = `%${query}%`;
+    const { results } = await db
+      .prepare(
+        `SELECT * FROM tracks WHERE status = 'ready' AND deleted_at IS NULL
+         AND (title LIKE ? OR artist LIKE ? OR album LIKE ?)
+         ORDER BY ready_at DESC, id DESC LIMIT 10`
+      )
+      .bind(like, like, like)
+      .all();
+    const rows = results || [];
+    const text = rows.length
+      ? ['Search results', '', ...rows.map((t, i) => `${i + 1}. ${libraryRowText(t)}`)].join('\n')
+      : `No published tracks match "${query}".`;
+    await replyText(env, chatId, text);
+    await markUpdate(db, update.update_id, 'library_search');
+    return json({ ok: true, library: 'search', count: rows.length });
+  }
+  const { results } = await db
+    .prepare(
+      `SELECT * FROM tracks WHERE status = 'ready' AND deleted_at IS NULL ORDER BY ready_at DESC, id DESC LIMIT 500`
+    )
+    .all();
+  const { pageItems, totalPages, page: safePage } = paginate(results || [], page, 5);
+  const text = pageItems.length
+    ? ['Library', `Page ${safePage + 1} of ${totalPages}`, '', ...pageItems.map((t, i) => `${safePage * 5 + i + 1}. ${libraryRowText(t)}`)].join('\n')
+    : 'The library is empty.';
+  await replyText(env, chatId, text, libraryKeyboard(pageItems, safePage, totalPages));
+  await markUpdate(db, update.update_id, 'library');
+  return json({ ok: true, library: 'browse', page: safePage });
+}
+
+async function handleQueueCommand(env, update, chatId, ownerId, page) {
+  const db = env.DB;
+  const { results } = await db
+    .prepare(
+      `SELECT * FROM drafts WHERE owner_id = ?
+       AND status IN ('received','downloading','processing','awaiting_review','failed')
+       ORDER BY owner_sequence IS NULL, owner_sequence ASC, created_at ASC LIMIT 200`
+    )
+    .bind(String(ownerId))
+    .all();
+  const { pageItems, totalPages, page: safePage } = paginate(results || [], page, 5);
+  const text = pageItems.length
+    ? ['Import queue', `Page ${safePage + 1} of ${totalPages}`, '', ...pageItems.map((d, i) => `${safePage * 5 + i + 1}. ${queueRowText(d)}`)].join('\n')
+    : 'The import queue is empty.';
+  await replyText(env, chatId, text, queueKeyboard(pageItems, safePage, totalPages));
+  await markUpdate(db, update.update_id, 'queue');
+  return json({ ok: true, queue: true, page: safePage });
+}
+
+async function handleStatusCommand(env, update, chatId) {
+  const report = await healthReport(env);
+  await replyText(env, chatId, renderStatusText(report));
+  await markUpdate(env.DB, update.update_id, 'status');
+  return json({ ok: true, status: true });
+}
+
+async function handleErrorsCommand(env, update, chatId) {
+  const db = env.DB;
+  const { results } = await db
+    .prepare('SELECT id, code, category, stage, track_id, message, created_at FROM error_log ORDER BY created_at DESC LIMIT 10')
+    .all();
+  const dead = await db.prepare(`SELECT COUNT(*) AS n FROM jobs WHERE status = 'dead'`).first();
+  await replyText(env, chatId, renderErrorsText(results || [], dead?.n ?? 0));
+  await markUpdate(db, update.update_id, 'errors');
+  return json({ ok: true, errors: true });
+}
+
+async function handleDropboxCommand(env, update, chatId, ownerId) {
+  const db = env.DB;
+  const { results } = await db
+    .prepare(
+      `SELECT id, label, enabled, health, quota_used, quota_total, last_verified_at, display_name
+       FROM dropbox_accounts ORDER BY created_at`
+    )
+    .all();
+  const accounts = results || [];
+  const lines = ['Dropbox accounts', ''];
+  for (const account of accounts) {
+    const quota =
+      account.quota_used != null && account.quota_total != null
+        ? `, ${(account.quota_used / 1024 / 1024).toFixed(1)} / ${(account.quota_total / 1024 / 1024).toFixed(1)} MB used`
+        : '';
+    lines.push(
+      `${account.label || 'Dropbox account'}: ${accountDisplayStatus(account)}${quota}${account.last_verified_at ? `, last verified ${account.last_verified_at}` : ''}`
     );
-    await markUpdate(db, update.update_id, 'edit_rejected');
-    return json({ ok: true, edit: 'rejected' });
   }
-
-  let meta = parseDraftMetadata(pending);
-  let lyricsValue = pending.lyrics;
-  if (field === 'lyrics') {
-    const cleared = check.value === '';
-    lyricsValue = cleared ? null : check.value;
-    meta = {
-      ...meta,
-      lyrics_present: !cleared,
-      lyrics_format: cleared ? null : 'plain',
-      lyrics_source: cleared ? null : 'manual',
-      lyrics_segments: null,
-    };
-  } else {
-    meta = applyEditToMetadata(meta, field, check.value);
+  if (!accounts.length) lines.push('No Dropbox accounts connected.');
+  const rows = [];
+  // Connect: a fresh OAuth state is created for this invocation and the
+  // reply carries the authorize URL button. States expire in 10 minutes.
+  try {
+    const state = crypto.randomUUID();
+    await db
+      .prepare('INSERT INTO oauth_states (state, admin_id, owner_id, chat_id, purpose, expires_at) VALUES (?, ?, ?, ?, ?, ?)')
+      .bind(state, '', String(ownerId), String(chatId), 'dropbox_connect', new Date(Date.now() + 10 * 60 * 1000).toISOString())
+      .run();
+    rows.push([{ text: 'Connect Dropbox', url: authorizeUrl(env, { state }) }]);
+  } catch {
+    lines.push('Dropbox connect is unavailable: check the Worker configuration.');
   }
-
-  await updateDraftFields(db, pending.id, {
-    metadata_json: JSON.stringify(meta),
-    lyrics: lyricsValue,
-    pending_edit: null,
-  });
-  const updated = await getDraft(db, pending.id);
-  const rendered = await editPreviewMessage(env, updated, buildPreviewText(updated), previewKeyboard(updated.id));
-  if (!rendered) {
-    await replyText(env, chatId, buildPreviewText(updated), previewKeyboard(updated.id));
+  for (const account of accounts) {
+    const buttons = [{ text: `Verify: ${account.label}`, callback_data: queueCallback('dbx_verify', account.id, 0) }];
+    if (account.enabled) {
+      buttons.push({ text: `Disconnect: ${account.label}`, callback_data: queueCallback('dbx_disconnect', account.id, 0) });
+    }
+    rows.push(buttons);
   }
-  await markUpdate(db, update.update_id, 'edit_applied');
-  return json({ ok: true, edit: 'applied', draftId: pending.id });
+  await replyText(env, chatId, lines.join('\n'), rows.length ? { inline_keyboard: rows } : null);
+  await markUpdate(db, update.update_id, 'dropbox');
+  return json({ ok: true, dropbox: true });
 }
 
 /**
- * Callback queries. Callback data is never trusted: the draft is
- * re-fetched from D1, the sender must be on the allowlist AND be the
- * draft's owner, and the draft must be in the state the action needs.
- * Every callback is answered, including forged or stale ones, which get
- * only a generic reply and change nothing.
+ * Callback queries. Callback data is never trusted: the entity is
+ * re-fetched from D1, the sender must be on the allowlist (and, for
+ * drafts, be the draft's owner), and the current state must allow the
+ * action. Every callback is answered — promptly, before any slow
+ * work — including forged or stale ones, which get only a generic
+ * reply and change nothing.
  */
 async function handleCallbackQuery(env, update) {
   const db = env.DB;
   const cq = update.callback_query || {};
-  const parsed = parseCallbackData(cq.data);
-  if (!parsed) {
-    await answerQuery(env, cq.id, 'Not available.');
-    return;
-  }
   const userId = cq.from?.id;
   if (!isOwner(env, userId)) {
     await answerQuery(env, cq.id, 'Not available.');
     return;
   }
+
+  const draftParsed = parseCallbackData(cq.data);
+  if (draftParsed) {
+    if (draftParsed.action === 'edit_track') {
+      await handleTrackEditCallback(env, cq, draftParsed);
+      return;
+    }
+    await handleDraftCallback(env, cq, draftParsed);
+    return;
+  }
+
+  const queueParsed = parseQueueCallback(cq.data);
+  if (queueParsed) {
+    await handleQueueCallback(env, update, cq, queueParsed);
+    return;
+  }
+
+  await answerQuery(env, cq.id, 'Not available.');
+}
+
+async function handleTrackEditCallback(env, cq, parsed) {
+  const db = env.DB;
+  const userId = cq.from?.id;
+  const chatId = cq.message?.chat?.id;
+  const track = await db
+    .prepare(`SELECT * FROM tracks WHERE id = ? AND status = 'ready' AND deleted_at IS NULL`)
+    .bind(parsed.draftId)
+    .first();
+  if (!track) {
+    await answerQuery(env, cq.id, 'Not available.');
+    return;
+  }
+  // Replace any existing pending edit for this owner+track.
+  await db.prepare('DELETE FROM pending_edits WHERE owner_id = ? AND track_id = ?').bind(String(userId), track.id).run();
+  await db
+    .prepare('INSERT INTO pending_edits (id, owner_id, track_id, field, created_at) VALUES (?, ?, ?, ?, ?)')
+    .bind(crypto.randomUUID(), String(userId), track.id, parsed.field, nowIso())
+    .run();
+  const label = FIELD_LABELS[parsed.field].toLowerCase();
+  await answerQuery(env, cq.id, `Send the new ${label} as a message.`);
+  if (chatId) {
+    await replyText(env, chatId, `Send the new ${label} as a message. Send /cancel to stop editing.`);
+  }
+}
+
+async function handleDraftCallback(env, cq, parsed) {
+  const db = env.DB;
+  const userId = cq.from?.id;
   const draft = await getDraft(db, parsed.draftId);
   if (!draft || String(draft.owner_id) !== String(userId)) {
     await answerQuery(env, cq.id, 'Not available.');
     return;
   }
-
   const chatId = cq.message?.chat?.id ?? draft.telegram_chat_id;
 
   if (parsed.action === 'approve') {
@@ -504,9 +669,9 @@ async function handleCallbackQuery(env, update) {
       await answerQuery(env, cq.id, 'This draft is no longer awaiting review.');
       return;
     }
+    await answerQuery(env, cq.id, 'Publishing…');
     const result = await publishDraft(env, draft.id);
     if (result.ok) {
-      await answerQuery(env, cq.id, 'Published.');
       const updated = await getDraft(db, draft.id);
       await editPreviewMessage(
         env,
@@ -515,9 +680,9 @@ async function handleCallbackQuery(env, update) {
         EMPTY_KEYBOARD
       );
     } else if (result.error === 'missing_fields') {
-      await answerQuery(env, cq.id, `Before approval, fill in: ${result.missing.join(', ')}. Use Edit metadata.`);
+      await replyText(env, chatId, `Before approval, fill in: ${result.missing.join(', ')}. Use Edit metadata.`);
     } else {
-      await answerQuery(env, cq.id, 'Publishing failed. The draft was not published.');
+      await replyText(env, chatId, 'Publishing failed. The draft was not published.');
     }
     return;
   }
@@ -533,13 +698,13 @@ async function handleCallbackQuery(env, update) {
       );
       return;
     }
-    if (draft.status !== 'awaiting_review') {
-      await answerQuery(env, cq.id, 'This draft is no longer awaiting review.');
+    if (!['awaiting_review', 'failed'].includes(draft.status)) {
+      await answerQuery(env, cq.id, 'This draft can no longer be discarded.');
       return;
     }
+    await answerQuery(env, cq.id, 'Discarding…');
     const result = await discardDraft(env, draft.id);
     if (result.ok) {
-      await answerQuery(env, cq.id, 'Discarded.');
       const updated = await getDraft(db, draft.id);
       await editPreviewMessage(
         env,
@@ -548,7 +713,7 @@ async function handleCallbackQuery(env, update) {
         EMPTY_KEYBOARD
       );
     } else {
-      await answerQuery(env, cq.id, 'Could not delete the stored files. Please try again.');
+      await replyText(env, chatId, 'Could not delete the stored files. Please try again.');
     }
     return;
   }
@@ -576,17 +741,6 @@ async function handleCallbackQuery(env, update) {
     return;
   }
 
-  if (parsed.action === 'edit_lyrics') {
-    if (draft.status !== 'awaiting_review') {
-      await answerQuery(env, cq.id, 'This draft is no longer awaiting review.');
-      return;
-    }
-    await updateDraftFields(db, draft.id, { pending_edit: 'lyrics' });
-    await answerQuery(env, cq.id, 'Send the new lyrics as a message.');
-    await replyText(env, chatId, 'Send the new lyrics as a message. Send /cancel to stop editing.');
-    return;
-  }
-
   if (parsed.action === 'cancel_edit') {
     const fresh = await getDraft(db, draft.id);
     if (fresh?.pending_edit) {
@@ -601,59 +755,261 @@ async function handleCallbackQuery(env, update) {
   await answerQuery(env, cq.id, 'Not available.');
 }
 
-function extractChatId(update) {  const m = update.message || update.channel_post;
+async function handleQueueCallback(env, update, cq, parsed) {
+  const db = env.DB;
+  const userId = cq.from?.id;
+  const chatId = cq.message?.chat?.id;
+
+  if (parsed.action === 'noop') {
+    await answerQuery(env, cq.id, 'OK');
+    return;
+  }
+
+  if (parsed.action === 'lib_page') {
+    await answerQuery(env, cq.id, 'OK');
+    if (chatId) {
+      const { results } = await db
+        .prepare(`SELECT * FROM tracks WHERE status = 'ready' AND deleted_at IS NULL ORDER BY ready_at DESC, id DESC LIMIT 500`)
+        .all();
+      const { pageItems, totalPages, page: safePage } = paginate(results || [], parsed.page, 5);
+      const text = pageItems.length
+        ? ['Library', `Page ${safePage + 1} of ${totalPages}`, '', ...pageItems.map((t, i) => `${safePage * 5 + i + 1}. ${libraryRowText(t)}`)].join('\n')
+        : 'The library is empty.';
+      await editCallbackMessage(env, cq, text, libraryKeyboard(pageItems, safePage, totalPages));
+    }
+    return;
+  }
+
+  if (parsed.action === 'lib_details') {
+    const track = await db.prepare('SELECT * FROM tracks WHERE id = ?').bind(parsed.id).first();
+    if (!track || track.status !== 'ready' || track.deleted_at) {
+      await answerQuery(env, cq.id, 'Not available.');
+      return;
+    }
+    await answerQuery(env, cq.id, 'OK');
+    const editButtons = DRAFT_FIELDS.map((field) => ({
+      text: FIELD_LABELS[field],
+      callback_data: `sonora:${track.id}:edit_track:${field}`,
+    }));
+    const keyboard = {
+      inline_keyboard: [
+        editButtons,
+        [
+          { text: 'Delete', callback_data: queueCallback('lib_delete', track.id, parsed.page) },
+          { text: 'Back', callback_data: queueCallback('lib_page', 'library', parsed.page) },
+        ],
+      ],
+    };
+    const edited = await editCallbackMessage(env, cq, trackDetailsText(track), keyboard);
+    if (!edited && chatId) await replyText(env, chatId, trackDetailsText(track), keyboard);
+    return;
+  }
+
+  if (parsed.action === 'lib_delete') {
+    const track = await db.prepare('SELECT * FROM tracks WHERE id = ?').bind(parsed.id).first();
+    if (!track || track.status !== 'ready' || track.deleted_at) {
+      await answerQuery(env, cq.id, 'Not available.');
+      return;
+    }
+    await answerQuery(env, cq.id, 'OK');
+    const keyboard = {
+      inline_keyboard: [
+        [
+          { text: 'Yes, delete', callback_data: queueCallback('lib_delete_confirm', track.id, parsed.page) },
+          { text: 'No', callback_data: queueCallback('lib_details', track.id, parsed.page) },
+        ],
+      ],
+    };
+    if (chatId) await replyText(env, chatId, `Delete "${libraryRowText(track)}"? This removes it from the catalog and deletes its stored files.`, keyboard);
+    return;
+  }
+
+  if (parsed.action === 'lib_delete_confirm') {
+    const track = await db.prepare('SELECT * FROM tracks WHERE id = ?').bind(parsed.id).first();
+    if (!track || track.deleted_at || track.status === 'deleted') {
+      await answerQuery(env, cq.id, 'Already deleted.');
+      return;
+    }
+    await answerQuery(env, cq.id, 'Deleting…');
+    const marked = await markDeleted(env, track.id);
+    if (!marked) {
+      if (chatId) await replyText(env, chatId, 'That track is already deleted.');
+      return;
+    }
+    const jobId = await enqueueJob(db, { type: 'cleanup', trackId: track.id, payload: null });
+    try {
+      await env.IMPORT_QUEUE.send({ jobId, trackId: track.id });
+    } catch (err) {
+      console.error(JSON.stringify({ category: 'queue_send_failed', jobId, message: String(err.message).slice(0, 200) }));
+      await recordQueueSendFailure(db, jobId, err.message);
+    }
+    if (chatId) await replyText(env, chatId, 'Deleted. The track is removed from the catalog and its files are being cleaned up.');
+    return;
+  }
+
+  if (parsed.action === 'lib_edit') {
+    const track = await db.prepare('SELECT * FROM tracks WHERE id = ?').bind(parsed.id).first();
+    if (!track || track.status !== 'ready' || track.deleted_at) {
+      await answerQuery(env, cq.id, 'Not available.');
+      return;
+    }
+    await answerQuery(env, cq.id, 'Choose a field to edit.');
+    if (chatId) {
+      const keyboard = {
+        inline_keyboard: [
+          DRAFT_FIELDS.map((field) => ({ text: FIELD_LABELS[field], callback_data: `sonora:${track.id}:edit_track:${field}` })),
+          [{ text: 'Back', callback_data: queueCallback('lib_details', track.id, parsed.page) }],
+        ],
+      };
+      await replyText(env, chatId, 'Choose the field to edit:', keyboard);
+    }
+    return;
+  }
+
+  if (parsed.action === 'queue_page') {
+    await answerQuery(env, cq.id, 'OK');
+    if (chatId) {
+      const { results } = await db
+        .prepare(
+          `SELECT * FROM drafts WHERE owner_id = ?
+           AND status IN ('received','downloading','processing','awaiting_review','failed')
+           ORDER BY owner_sequence IS NULL, owner_sequence ASC, created_at ASC LIMIT 200`
+        )
+        .bind(String(userId))
+        .all();
+      const { pageItems, totalPages, page: safePage } = paginate(results || [], parsed.page, 5);
+      const text = pageItems.length
+        ? ['Import queue', `Page ${safePage + 1} of ${totalPages}`, '', ...pageItems.map((d, i) => `${safePage * 5 + i + 1}. ${queueRowText(d)}`)].join('\n')
+        : 'The import queue is empty.';
+      await editCallbackMessage(env, cq, text, queueKeyboard(pageItems, safePage, totalPages));
+    }
+    return;
+  }
+
+  if (parsed.action === 'queue_review') {
+    const draft = await getDraft(db, parsed.id);
+    if (!draft || String(draft.owner_id) !== String(userId)) {
+      await answerQuery(env, cq.id, 'Not available.');
+      return;
+    }
+    if (draft.status !== 'awaiting_review') {
+      await answerQuery(env, cq.id, 'This draft is no longer awaiting review.');
+      return;
+    }
+    await answerQuery(env, cq.id, 'OK');
+    if (chatId) await replyText(env, chatId, buildPreviewText(draft), previewKeyboard(draft.id));
+    return;
+  }
+
+  if (parsed.action === 'queue_retry') {
+    const draft = await getDraft(db, parsed.id);
+    if (!draft || String(draft.owner_id) !== String(userId)) {
+      await answerQuery(env, cq.id, 'Not available.');
+      return;
+    }
+    if (draft.status !== 'failed') {
+      await answerQuery(env, cq.id, 'This draft cannot be retried.');
+      return;
+    }
+    await answerQuery(env, cq.id, 'Retrying…');
+    const reset = await transitionDraft(db, draft.id, ['failed'], 'received');
+    if (!reset.transitioned) {
+      if (chatId) await replyText(env, chatId, 'That draft could not be retried.');
+      return;
+    }
+    const meta = parseDraftMetadata(draft);
+    const jobId = await enqueueJob(db, { type: 'import', trackId: null, payload: { draft_id: draft.id, ext: meta.ext || 'mp3' } });
+    try {
+      await env.IMPORT_QUEUE.send({ jobId, draftId: draft.id });
+    } catch (err) {
+      console.error(JSON.stringify({ category: 'queue_send_failed', jobId, message: String(err.message).slice(0, 200) }));
+      await recordQueueSendFailure(db, jobId, err.message);
+    }
+    if (chatId) await replyText(env, chatId, 'Retrying that draft.');
+    return;
+  }
+
+  if (parsed.action === 'queue_discard') {
+    const draft = await getDraft(db, parsed.id);
+    if (!draft || String(draft.owner_id) !== String(userId)) {
+      await answerQuery(env, cq.id, 'Not available.');
+      return;
+    }
+    if (!['awaiting_review', 'failed'].includes(draft.status)) {
+      await answerQuery(env, cq.id, 'This draft can no longer be discarded.');
+      return;
+    }
+    await answerQuery(env, cq.id, 'Discarding…');
+    const result = await discardDraft(env, draft.id);
+    if (result.ok) {
+      if (chatId) await replyText(env, chatId, 'Discarded.');
+    } else {
+      if (chatId) await replyText(env, chatId, 'Could not delete the stored files. Please try again.');
+    }
+    return;
+  }
+
+  if (parsed.action === 'dbx_verify') {
+    const account = await db.prepare('SELECT * FROM dropbox_accounts WHERE id = ?').bind(parsed.id).first();
+    if (!account) {
+      await answerQuery(env, cq.id, 'Not available.');
+      return;
+    }
+    await answerQuery(env, cq.id, 'Checking…');
+    const result = await checkAccount(db, env, account);
+    if (chatId) {
+      await replyText(
+        env,
+        chatId,
+        result.ok
+          ? `${account.label}: Healthy.`
+          : `${account.label}: check failed — ${String(result.error || 'unknown error').slice(0, 200)}`
+      );
+    }
+    return;
+  }
+
+  if (parsed.action === 'dbx_disconnect') {
+    const account = await db.prepare('SELECT id, label FROM dropbox_accounts WHERE id = ?').bind(parsed.id).first();
+    if (!account) {
+      await answerQuery(env, cq.id, 'Not available.');
+      return;
+    }
+    await answerQuery(env, cq.id, 'OK');
+    const keyboard = {
+      inline_keyboard: [[
+        { text: 'Yes, disconnect', callback_data: queueCallback('dbx_disconnect_confirm', account.id, 0) },
+        { text: 'No', callback_data: queueCallback('noop', account.id, 0) },
+      ]],
+    };
+    if (chatId) await replyText(env, chatId, `Disconnect "${account.label}"? Its stored files are never deleted, but the account stops serving media until reconnected.`, keyboard);
+    return;
+  }
+
+  if (parsed.action === 'dbx_disconnect_confirm') {
+    const account = await db.prepare('SELECT id, label FROM dropbox_accounts WHERE id = ?').bind(parsed.id).first();
+    if (!account) {
+      await answerQuery(env, cq.id, 'Not available.');
+      return;
+    }
+    await answerQuery(env, cq.id, 'Disconnecting…');
+    const ok = await disconnectAccount(db, account.id);
+    if (chatId) await replyText(env, chatId, ok ? `"${account.label}" disconnected.` : 'That account was not found.');
+    return;
+  }
+
+  await answerQuery(env, cq.id, 'Not available.');
+}
+
+function extractChatId(update) {
+  const m = update.message || update.channel_post || update.callback_query?.message;
   return m?.chat?.id ?? null;
 }
 function extractMessageId(update) {
-  const m = update.message || update.channel_post;
+  const m = update.message || update.channel_post || update.callback_query?.message;
   return m?.message_id ?? null;
 }
 
 async function markUpdate(db, updateId, status) {
   await db.prepare('UPDATE telegram_updates SET status = ?, processed_at = ? WHERE update_id = ?').bind(status, nowIso(), updateId).run();
-}
-
-async function findSource(db, chatId) {
-  return db.prepare('SELECT * FROM sources WHERE chat_id = ?').bind(chatId).first();
-}
-
-/** Idempotent rejection record: repeated updates never re-run work. */
-async function recordRejection(db, audio, code, reason) {
-  const existing = await db
-    .prepare('SELECT id FROM tracks WHERE telegram_chat_id = ? AND telegram_message_id = ?')
-    .bind(audio.chatId, audio.messageId)
-    .first();
-  if (existing) return;
-  await db
-    .prepare(
-      `INSERT INTO tracks (id, telegram_chat_id, telegram_message_id, status, error, source_metadata)
-       VALUES (?, ?, ?, 'failed', ?, ?)`
-    )
-    .bind(
-      crypto.randomUUID(),
-      audio.chatId,
-      audio.messageId,
-      `${code}: ${reason}`,
-      JSON.stringify({ fileId: audio.fileId, filename: audio.filename, durationSeconds: audio.durationSeconds })
-    )
-    .run();
-}
-
-export async function registerWebhook(env, workerUrl) {
-  const secret = env.TELEGRAM_WEBHOOK_SECRET;
-  if (!secret || secret.length < 16) {
-    throw new TelegramError('TELEGRAM_WEBHOOK_SECRET must be at least 16 characters', { code: 'not_configured' });
-  }
-  // The webhook URL is built only from the validated origin: a
-  // placeholder PUBLIC_WORKER_URL fails loudly here instead of
-  // registering a webhook that points at an example host.
-  let origin;
-  try {
-    origin = validatePublicWorkerUrl({ PUBLIC_WORKER_URL: workerUrl ?? env.PUBLIC_WORKER_URL });
-  } catch (err) {
-    throw new TelegramError(err.message, { code: 'not_configured' });
-  }
-  const url = `${origin}/api/telegram/webhook`;
-  await telegram.setWebhook(env, url, secret);
-  return url;
 }

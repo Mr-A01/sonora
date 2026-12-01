@@ -3,9 +3,9 @@
  * Pure functions over draft rows: no D1, no network, no secrets.
  *
  * Provenance labels are facts about where a value came from, and only the
- * four labels below may ever appear. 'ai-suggested' appears only when an AI
- * suggestion actually exists; the draft pipeline runs no AI completion, so
- * it never appears spuriously. Callback data carries ids and actions only —
+ * four labels below may ever appear. 'ai-suggested' appears only when the
+ * AI metadata cleanup actually changed or suggested a value. Callback
+ * data carries ids and actions only —
  * never metadata values — and is always re-validated against D1 by the
  * caller before anything changes.
  */
@@ -20,7 +20,6 @@ export const FIELD_LABELS = {
   album: 'Album',
   year: 'Year',
   genre: 'Genre',
-  lyrics: 'Lyrics',
 };
 
 /**
@@ -57,9 +56,6 @@ export function buildDraftMetadata({ resolved, origin, durationSeconds, fileSize
     ext: ext ?? null,
     cover_present: Boolean(coverPresent),
     cover_mime: coverMime ?? null,
-    lyrics_present: false,
-    lyrics_format: null,
-    lyrics_source: null,
   };
 }
 
@@ -101,7 +97,6 @@ export function buildPreviewText(draft, { heading = 'Draft preview — awaiting 
     `Duration: ${Number.isInteger(meta.duration_seconds) ? secondsToDisplay(meta.duration_seconds) : 'unknown'}`,
     `File size: ${formatFileSize(meta.file_size_bytes)}`,
     `Cover: ${meta.cover_present ? 'present' : 'absent'}`,
-    `Lyrics: ${meta.lyrics_present ? 'present' : 'absent'}`,
     '',
     footer,
   ];
@@ -111,10 +106,7 @@ export function buildPreviewText(draft, { heading = 'Draft preview — awaiting 
 export function previewKeyboard(draftId, { previewUrl = null } = {}) {
   const rows = [
     [{ text: 'Approve', callback_data: `sonora:${draftId}:approve` }],
-    [
-      { text: 'Edit metadata', callback_data: `sonora:${draftId}:edit_meta` },
-      { text: 'Edit lyrics', callback_data: `sonora:${draftId}:edit_lyrics` },
-    ],
+    [{ text: 'Edit metadata', callback_data: `sonora:${draftId}:edit_meta` }],
     [{ text: 'Discard', callback_data: `sonora:${draftId}:discard` }],
   ];
   // Additive: an absolute signed preview URL lets the owner listen to
@@ -133,7 +125,7 @@ export function fieldKeyboard(draftId) {
   };
 }
 
-const CALLBACK_ACTIONS = ['approve', 'edit_meta', 'edit_lyrics', 'discard', 'edit_field', 'cancel_edit'];
+const CALLBACK_ACTIONS = ['approve', 'edit_meta', 'discard', 'edit_field', 'cancel_edit', 'edit_track'];
 
 /**
  * Parses `sonora:{draft_id}:{action}` (plus `:field` for edit_field).
@@ -147,7 +139,7 @@ export function parseCallbackData(data) {
   if (parts.length < 3 || parts[0] !== 'sonora') return null;
   const [, draftId, action, field] = parts;
   if (!draftId || !CALLBACK_ACTIONS.includes(action)) return null;
-  if (action === 'edit_field') {
+  if (action === 'edit_field' || action === 'edit_track') {
     if (!DRAFT_FIELDS.includes(field) || parts.length !== 4) return null;
     return { draftId, action, field };
   }
@@ -166,13 +158,6 @@ export function validateEdit(field, rawValue) {
   if (typeof rawValue !== 'string') return { ok: false, error: 'send a text value' };
   if (CONTROL_CHARS.test(rawValue)) {
     return { ok: false, error: 'the value contains control characters; send plain text' };
-  }
-  if (field === 'lyrics') {
-    const value = rawValue.normalize('NFC').trim();
-    if ([...value].length > 20000) {
-      return { ok: false, error: 'lyrics must be at most 20000 characters' };
-    }
-    return { ok: true, value };
   }
   if (field === 'year') {
     const trimmed = rawValue.normalize('NFC').trim();
@@ -206,7 +191,6 @@ export function validateEdit(field, rawValue) {
 /** Applies a validated edit to the parsed metadata document. */
 export function applyEditToMetadata(meta, field, value) {
   const next = { ...meta, fields: { ...(meta.fields || {}) } };
-  if (field === 'lyrics') return next;
   if (value == null) {
     delete next.fields[field];
   } else {

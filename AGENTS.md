@@ -11,14 +11,18 @@ Entry point for coding agents working in this repository.
    disagree, verify the code and update the docs in the same change.
 
 Layout: static player at the root (`index.html`, `css/`, `js/`, `audio/`), the
-Cloudflare backend in `cloud/worker/` (independently buildable), admin SPA in
-`cloud/worker/public/admin/`, all technical docs in `docs/`.
+Cloudflare backend in `cloud/worker/` (independently buildable), all technical
+docs in `docs/`. There is no web management UI and no admin SPA: Telegram is
+the only management interface.
 
 Do not add a second documentation directory, a per-subsystem README, a framework
-or bundler for the player, or a mandatory Groq dependency.
+or bundler for the player, or a mandatory external AI-provider dependency.
+Groq was fully removed in the December 2026 Telegram-only refactor; Workers AI
+metadata cleanup is the only AI step in the pipeline.
 
 Quick checks:
 
 ```bash
+node --test tests/*.test.js        # frontend suites, from the repository root
 cd cloud/worker && npm test && npm run build
 ```

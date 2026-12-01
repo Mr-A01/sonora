@@ -1,7 +1,8 @@
 # 🎧 SONORA — Listen deeper.
 
-A dark, gold-accented music player with a Cloudflare-native backend that ingests
-audio from Telegram and publishes a live catalog.
+A dark, gold-accented music player with a Cloudflare-native backend. The owner
+manages the catalog only from a private Telegram chat with the bot; audio is
+stored in Dropbox and published as a live catalog for the player.
 
 <p>
 <a href="https://github.com/Mr-A01/sonora"><img alt="Upstream" src="https://img.shields.io/badge/upstream-Mr--A01%2Fsonora-D9A441?style=flat-square"></a>
@@ -33,20 +34,25 @@ audio from Telegram and publishes a live catalog.
 - **Cloud catalog** — the player reads `GET /api/manifest.json` when
   `window.SONORA_API` is set; otherwise it uses the static, empty
   `audio/manifest.json`.
-- **Telegram intake** — a webhook queues jobs; messages carry IDs only, never audio.
+- **Telegram-only management** — a persistent reply-keyboard menu
+  (Library, Import Queue, Dropbox, Status, Settings, Help) and commands
+  `/start`, `/help`, `/dropbox`, `/queue`, `/library`, `/status`,
+  `/errors`, `/cancel`, guarded by an owner allowlist that fails closed.
+  Settings currently shows the help text. There is no web management
+  interface of any kind.
 - **Owner drafts (Telegram DM)** — audio sent by an allowlisted owner in a
   private chat becomes a draft: a preview with per-field provenance
-  (extracted / filename-derived / user-confirmed) and Approve / Edit /
-  Discard buttons. Nothing auto-publishes; approval is always explicit.
-  Files over ~20 MB cannot be delivered by the Bot API and are refused
-  honestly. See [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) §4 and
+  (extracted / filename-derived / ai-suggested / user-confirmed) and
+  Approve / Edit / Discard buttons, plus a signed 1-hour preview link.
+  Nothing auto-publishes; approval is always explicit. Files over
+  ~20 MB cannot be delivered by the Bot API and are refused honestly.
+  See [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) §4 and
   [`docs/OPERATIONS.md`](docs/OPERATIONS.md) §6.
-- **Pipeline** — download → duration probe → tags → Dropbox storage →
-  lyrics → publish, with durable state at each stage.
-- **Lyrics** — embedded SYLT/USLT honored; otherwise Workers AI Whisper plus a
-  conservative Qwen cleanup that keeps original timings.
-- **Admin SPA** — tracks, sources, Dropbox accounts, errors, health; served from
-  the Worker origin so sessions stay first-party.
+- **Pipeline** — download → duration probe → tags/cover → Workers AI
+  metadata cleanup → Dropbox storage → owner review → publish, with
+  durable state at each stage. Drafts from one owner are processed in
+  arrival order. The AI step only cleans metadata; it never invents a
+  release year and its failure never fails an import.
 
 ## 🧩 Main components
 
@@ -55,7 +61,6 @@ audio from Telegram and publishes a live catalog.
 | `index.html`, `css/`, `js/` | Static player. No framework, no bundler. |
 | `audio/manifest.json` | Offline fallback catalog (starts empty). |
 | `cloud/worker/` | Cloudflare Worker: routes, services, jobs, D1 migrations, tests. |
-| `cloud/worker/public/admin/` | Admin interface served by the Worker. |
 | `docs/` | Agent-oriented technical documentation. |
 
 ## 🚀 Quick start
@@ -69,23 +74,27 @@ cd cloud/worker
 npm install
 cp .dev.vars.example .dev.vars       # fill placeholders; never commit
 npm run migrate:local
-npm run dev                          # admin at /admin/
+npm run dev
 ```
+
+Management happens only in the owner's private Telegram chat with the bot.
+Deploying the Worker, connecting Dropbox, and registering the webhook are
+covered in [`docs/OPERATIONS.md`](docs/OPERATIONS.md) §5–§7.
 
 ## 🧪 Tests
 
 ```bash
-# frontend DSP/wiring tests (no browser)
-node --test tests/dsp.test.js tests/audio.test.js
+# frontend suites (no browser)
+node --test tests/*.test.js
 
 cd cloud/worker
 npm test        # node:test, no network, mocked providers
 npm run build   # wrangler dry-run bundle check
 ```
 
-On Node 24 the Worker's `node --test tests/` directory form fails in
-this environment; the explicit file form runs the same suites. Browser
-playback verification still needs a real browser run.
+Tests are offline by design. Browser playback verification still needs a
+real browser run, and provider connectivity is only proven by
+`GET /api/health` on the deployed Worker.
 
 ## 📚 Documentation
 

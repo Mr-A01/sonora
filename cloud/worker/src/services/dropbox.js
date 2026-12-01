@@ -82,7 +82,7 @@ export async function exchangeCode(env, code, redirectUri) {
  * this one derivation.
  */
 export function dropboxRedirectUri(env) {
-  return `${validatePublicWorkerUrl(env)}/api/admin/dropbox/callback`;
+  return `${validatePublicWorkerUrl(env)}/api/dropbox/callback`;
 }
 
 export function authorizeUrl(env, { state, redirectUri } = {}) {
@@ -117,6 +117,33 @@ export async function storeAccount(db, env, { label, refreshToken, folder = '/so
     .bind(id, label, ciphertext, iv, folder)
     .run();
   return id;
+}
+
+/**
+ * Display status for Telegram /dropbox and health summaries. Never
+ * exposes tokens, paths, or account ids.
+ */
+export function accountDisplayStatus(account) {
+  if (!account || !account.enabled) return 'Disconnected';
+  if (account.health === 'healthy') return 'Healthy';
+  if (account.health === 'unverified') return 'Not verified';
+  if (account.health === 'error' || account.health === 'revoked') return 'Needs reconnect';
+  return 'Not verified';
+}
+
+/**
+ * Disconnect: disables the account and invalidates its stored tokens.
+ * Never deletes Dropbox files and never touches track_storage rows.
+ * Returns false when the account does not exist.
+ */
+export async function disconnectAccount(db, accountId) {
+  const account = await db.prepare('SELECT id FROM dropbox_accounts WHERE id = ?').bind(accountId).first();
+  if (!account) return false;
+  await db
+    .prepare(`UPDATE dropbox_accounts SET enabled=0, refresh_token_enc=?, refresh_token_iv=?, access_token=NULL, health=?, updated_at=? WHERE id=?`)
+    .bind('revoked', 'revoked', 'revoked', ts(), accountId)
+    .run();
+  return true;
 }
 
 async function rpc(env, token, endpoint, body) {
@@ -198,158 +225,6 @@ export async function uploadFile(db, env, account, path, bytes) {
     });
   }
   return res.json();
-}
-
-/* ------------------------------------------------------------------ */
-/* Upload sessions: chunked streaming upload for files too large to   */
-/* hold in Worker memory (the admin direct-upload path, up to          */
-/* MAX_DIRECT_UPLOAD_BYTES). Dropbox has no session-abort call: if a  */
-/* session fails before finish, nothing is committed — no partial      */
-/* object exists, so callers only need to record the failure in D1.    */
-/* ------------------------------------------------------------------ */
-
-/** One session chunk. Larger chunks are rejected by Dropbox; smaller is fine. */
-export const UPLOAD_SESSION_CHUNK_BYTES = 4 * 1024 * 1024;
-/** Admin direct-upload ceiling: a Worker platform streaming limit, not a Dropbox limit. */
-export const MAX_DIRECT_UPLOAD_BYTES = 100 * 1024 * 1024;
-
-async function sessionCall(token, endpoint, arg, body) {
-  const res = await fetch(`${CONTENT}${endpoint}`, {
-    method: 'POST',
-    headers: {
-      authorization: `Bearer ${token}`,
-      'content-type': 'application/octet-stream',
-      'dropbox-api-arg': JSON.stringify(arg),
-    },
-    body,
-  });
-  if (!res.ok) {
-    const text = await res.text();
-    throw new DropboxError(`${endpoint} failed: HTTP ${res.status} ${text.slice(0, 200)}`, {
-      status: res.status,
-      retryable: res.status === 429 || res.status >= 500,
-    });
-  }
-  if (res.status === 204) return null;
-  return res.json();
-}
-
-async function sessionStartWithToken(token) {
-  const result = await sessionCall(token, '/files/upload_session/start', { close: false }, new Uint8Array(0));
-  if (!result?.session_id) throw new DropboxError('upload session start returned no session_id');
-  return result.session_id;
-}
-
-async function sessionAppendWithToken(token, sessionId, offset, bytes) {
-  await sessionCall(
-    token,
-    '/files/upload_session/append_v2',
-    { cursor: { session_id: sessionId, offset }, close: false },
-    bytes
-  );
-}
-
-async function sessionFinishWithToken(token, sessionId, offset, path, bytes) {
-  return sessionCall(
-    token,
-    '/files/upload_session/finish',
-    { cursor: { session_id: sessionId, offset }, commit: { path, mode: 'add', autorename: false, mute: true } },
-    bytes
-  );
-}
-
-export async function uploadSessionStart(db, env, account) {
-  return sessionStartWithToken(await getAccessToken(db, env, account));
-}
-
-export async function uploadSessionAppend(db, env, account, sessionId, offset, bytes) {
-  return sessionAppendWithToken(await getAccessToken(db, env, account), sessionId, offset, bytes);
-}
-
-export async function uploadSessionFinish(db, env, account, sessionId, offset, path, bytes) {
-  return sessionFinishWithToken(await getAccessToken(db, env, account), sessionId, offset, path, bytes);
-}
-
-function concatPieces(pieces, total) {
-  const out = new Uint8Array(total);
-  let at = 0;
-  for (const piece of pieces) {
-    out.set(piece, at);
-    at += piece.length;
-  }
-  return out;
-}
-
-/**
- * Streams `source` into Dropbox as one upload session, holding at most
- * one chunk (plus one inbound read piece) in memory at a time. `source`
- * may be a ReadableStream or an async/sync iterable of Uint8Arrays.
- * Every full chunk is appended in offset order; the remainder is
- * committed by exactly one finish call. Any error (including a source
- * error mid-stream) propagates before finish, so no partial object is
- * left in Dropbox. Returns the Dropbox finish metadata.
- */
-export async function uploadViaSession(db, env, account, path, source, { chunkSize = UPLOAD_SESSION_CHUNK_BYTES } = {}) {
-  if (!Number.isInteger(chunkSize) || chunkSize <= 0) throw new Error('chunkSize must be a positive integer');
-  const token = await getAccessToken(db, env, account);
-  const sessionId = await sessionStartWithToken(token);
-  const pieces = [];
-  let buffered = 0;
-  let offset = 0;
-
-  async function flushFullChunks() {
-    while (buffered >= chunkSize) {
-      const all = concatPieces(pieces, buffered);
-      const chunk = all.slice(0, chunkSize);
-      const rest = all.slice(chunkSize);
-      await sessionAppendWithToken(token, sessionId, offset, chunk);
-      offset += chunkSize;
-      pieces.length = 0;
-      if (rest.length) pieces.push(rest);
-      buffered = rest.length;
-    }
-  }
-
-  const iterator =
-    typeof source?.getReader === 'function'
-      ? (async function* () {
-          const reader = source.getReader();
-          try {
-            for (;;) {
-              const { done, value } = await reader.read();
-              if (done) break;
-              yield value;
-            }
-          } finally {
-            try {
-              await reader.cancel();
-            } catch {
-              // Already closed/errored: nothing to cancel.
-            }
-          }
-        })()
-      : source[Symbol.asyncIterator]
-        ? source
-        : source[Symbol.iterator]
-          ? source
-          : null;
-  if (!iterator) throw new Error('upload source must be a ReadableStream or an iterable of Uint8Arrays');
-
-  for await (const piece of iterator) {
-    if (!(piece instanceof Uint8Array)) throw new Error('upload source must yield Uint8Arrays');
-    if (piece.length) {
-      pieces.push(piece);
-      buffered += piece.length;
-      await flushFullChunks();
-    }
-  }
-  const remainder = concatPieces(pieces, buffered);
-  // A zero-byte source must never commit an empty object: callers treat
-  // it as an empty upload (the admin endpoint rejects it before any
-  // storage row is marked stored). A file that is an exact multiple of
-  // the chunk size still finishes here, because offset > 0 in that case.
-  if (offset === 0 && remainder.length === 0) throw new Error('upload source is empty');
-  return sessionFinishWithToken(token, sessionId, offset, path, remainder);
 }
 
 export async function deleteFile(db, env, account, path) {

@@ -1,24 +1,24 @@
 /**
- * Owner draft workflow: download -> analyze -> Dropbox -> preview, then
- * explicit approval publishes the track. No step here publishes anything:
- * the track row stays in 'pending'/'processing' (invisible to the manifest)
- * until publishDraft() flips it to 'ready' after an owner approval.
+ * Owner draft workflow: download -> analyze -> AI metadata cleanup ->
+ * Dropbox -> preview, then explicit approval publishes the track. No
+ * step here publishes anything: the track row stays in
+ * 'pending'/'processing' (invisible to the manifest) until
+ * publishDraft() flips it to 'ready' after an owner approval. No
+ * lyrics are extracted, stored, or served; no transcription runs.
  *
  * Idempotency: every step re-checks the draft's durable status first. A
  * redelivered job for a draft already at awaiting_review (or beyond) is a
  * no-op; a failed draft retries at most DRAFT_MAX_ATTEMPTS times, then
  * stays 'failed' and the job is acknowledged so it cannot loop forever.
- * Transcription never runs for drafts: only embedded lyrics are carried
- * into the preview, and only after approval into the lyrics table.
  */
-import { nowIso, dropboxCoverPath } from '../lib/ids.js';
-import { detectAudioExtension, isPreview } from '../services/audio.js';
+import { nowIso, dropboxAudioPath, dropboxCoverPath } from '../lib/ids.js';
+import { detectAudioExtension, probeDuration, audioContentType as audioType } from '../services/audio.js';
 import { readTags, parseFilename } from '../services/tags.js';
-import { resolveMetadata } from '../services/metadata.js';
-import { downloadFile, uploadFile } from '../services/dropbox.js';
-import { storedObjectsForTrack, beginOperation, completeOperation, failOperation } from '../services/storage.js';
+import { resolveMetadata, cleanMetadataWithAi } from '../services/metadata.js';
+import { uploadFile, pickAccount, checkAccount } from '../services/dropbox.js';
+import { beginOperation, completeOperation, failOperation } from '../services/storage.js';
 import { telegram } from '../services/telegram.js';
-import { getDraft, transitionDraft, updateDraftFields } from '../db/drafts.js';
+import { getDraft, transitionDraft } from '../db/drafts.js';
 import {
   buildDraftMetadata,
   parseDraftMetadata,
@@ -26,14 +26,7 @@ import {
   previewKeyboard,
   draftFields,
 } from '../services/drafts.js';
-import {
-  analyzeAudio,
-  uploadAudioAndCover,
-  embeddedLyrics,
-  saveLyrics,
-  previewThreshold,
-  ImportError,
-} from './import.js';
+import { recordError } from '../services/errors.js';
 import { cleanupTrack } from './cleanup.js';
 import { createDraftPreviewUrl } from '../services/preview.js';
 
@@ -42,7 +35,25 @@ export const DRAFT_MAX_ATTEMPTS = 3;
 const TERMINAL_FAILURE_NOTICE =
   'The file could not be imported. The draft is marked as failed and nothing was published.';
 
-/** Best-effort Telegram send: a failed notice never fails the job. Direct-upload drafts have no chat, so there is nobody to notify. */
+export class ImportError extends Error {
+  constructor(message, { retryable = true, code = 'import_failed' } = {}) {
+    super(message);
+    this.name = 'ImportError';
+    this.retryable = retryable;
+    this.code = code;
+  }
+}
+
+/** Best-effort error recording: a logging failure never fails the job. */
+async function logFailure(db, { code, category, stage, trackId, message }) {
+  try {
+    await recordError(db, { code, category, stage, trackId, message });
+  } catch {
+    // Logging must never fail the import itself.
+  }
+}
+
+/** Best-effort Telegram send: a failed notice never fails the job. */
 async function notifyOwner(env, chatId, text) {
   if (!chatId) return;
   try {
@@ -70,174 +81,97 @@ async function failDraftTerminal(env, draft, reason, notice) {
   return { ok: true, failed: reason };
 }
 
-/** Head-read ceiling for direct-upload tag extraction: tags live in file headers for the formats handled here. */
-export const DIRECT_UPLOAD_HEAD_BYTES = 1024 * 1024;
-
-/** Reads at most `maxBytes` of a Dropbox download, even if the upstream ignores the Range. */
-async function downloadHeadBytes(env, account, path, maxBytes) {
-  const upstream = await downloadFile(env.DB, env, account, path, { range: `bytes=0-${maxBytes - 1}` });
-  const reader = upstream.body.getReader();
-  const chunks = [];
-  let total = 0;
-  try {
-    for (;;) {
-      const { done, value } = await reader.read();
-      if (done) break;
-      if (!value?.length) continue;
-      const room = maxBytes - total;
-      if (room <= 0) break;
-      const take = value.length > room ? value.slice(0, room) : value;
-      chunks.push(take);
-      total += take.length;
-      if (total >= maxBytes) break;
-    }
-  } finally {
-    try {
-      await reader.cancel();
-    } catch {
-      // Reader already closed.
-    }
-  }
-  const out = new Uint8Array(total);
-  let at = 0;
-  for (const chunk of chunks) {
-    out.set(chunk, at);
-    at += chunk.length;
-  }
-  return out;
-}
-
-function coverExt(mime) {
-  if (/png/i.test(mime)) return 'png';
-  if (/webp/i.test(mime)) return 'webp';
-  return 'jpg';
-}
-
 /**
- * Direct-upload drafts (source 'direct_upload'): the audio is already
- * in Dropbox, so there is no Telegram download and no preview message
- * to send. Tags and cover are extracted from a bounded 1 MiB head
- * read of the stored file. Duration comes only from header values
- * that live at the start of the file (FLAC STREAMINFO, MP4 mvhd,
- * WAV header, via readTags): MP3 frame-walk and OGG granule durations
- * need the file tail, so they are never probed on a truncated head —
- * an unknown duration stays null and the draft waits for review with
- * its duration missing, rather than carrying a partial-file estimate.
- * MP4 files whose moov atom is at the end likewise yield no tags or
- * duration from the head; metadata then falls back to the filename
- * (and any title/artist the admin supplied), and the draft lands in
- * awaiting_review with duration unknown. Called with the draft in
- * 'downloading' state; returns the same result shape as processDraft.
+ * Shared analysis: embedded tags, duration, and deterministic metadata.
+ * No AI runs here; callers run cleanMetadataWithAi after this step.
  */
-async function processDirectUploadDraft(env, draft, meta = {}) {
-  const db = env.DB;
-  const draftId = draft.id;
-  const stored = parseDraftMetadata(draft);
-  const ext =
-    meta.ext && /^(mp3|m4a|ogg|opus|flac|wav)$/.test(meta.ext)
-      ? meta.ext
-      : detectAudioExtension(stored.mime_type, stored.filename);
-
-  const objects = await storedObjectsForTrack(db, draftId);
-  const audioObj = objects.find((o) => o.object_type === 'audio' && o.state === 'stored');
-  if (!audioObj?.object_key || !audioObj?.dropbox_account_id) {
-    throw new ImportError('direct-upload audio object is not stored', { retryable: false });
-  }
-  const account = await db.prepare('SELECT * FROM dropbox_accounts WHERE id = ?').bind(audioObj.dropbox_account_id).first();
-  if (!account || !account.enabled) {
-    throw new ImportError('Dropbox account for the direct upload is not available', { retryable: false });
-  }
-
-  const head = await downloadHeadBytes(env, account, audioObj.object_key, DIRECT_UPLOAD_HEAD_BYTES);
-  const id3 = readTags(head);
-  const duration = Number.isInteger(id3.durationSeconds)
-    ? id3.durationSeconds
-    : Number.isInteger(stored.duration_seconds)
-      ? stored.duration_seconds
+export function analyzeAudio(bytes, ext, source = {}) {
+  const extracted = readTags(bytes);
+  const id3 = extracted;
+  const probed = probeDuration(bytes, ext);
+  const duration = Number.isInteger(source.durationSeconds)
+    ? source.durationSeconds
+    : Number.isInteger(probed)
+      ? probed
       : null;
   const resolved = resolveMetadata({
     tags: id3.tags,
-    telegram: {},
-    filename: parseFilename(stored.filename),
-    existing: { title: stored.admin_title ?? null, artist: stored.admin_artist ?? null },
+    telegram: { title: source.title, artist: source.performer, album: null },
+    filename: parseFilename(source.filename),
   });
+  return { id3, probed, duration, resolved };
+}
 
-  if (duration != null && isPreview(duration, previewThreshold(env))) {
-    return failDraftTerminal(
-      env,
-      draft,
-      `preview_too_short: ${duration}s is at or below ${previewThreshold(env)}s`,
-      null
-    );
+/**
+ * Shared Dropbox upload: audio is mandatory, cover is optional. Throws
+ * ImportError on an audio failure (after recording the failed operation);
+ * a failed cover upload is logged and the cover is dropped, never fatal.
+ */
+export async function uploadAudioAndCover(env, db, { trackId, bytes, ext, cover }) {
+  const account = await pickAccount(db, env, bytes.length + (cover ? cover.data.length : 0));
+  if (!account) {
+    await logFailure(db, {
+      code: 'dropbox_upload_failed',
+      category: 'dropbox_unavailable',
+      stage: 'dropbox',
+      trackId,
+      message: 'no enabled Dropbox account is configured or has capacity',
+    });
+    throw new ImportError('Dropbox upload failed: no enabled Dropbox account is configured or has capacity', {
+      code: 'dropbox_upload_failed',
+    });
   }
 
-  const processing = await transitionDraft(db, draftId, ['downloading', 'processing'], 'processing');
-  if (!processing.transitioned) return { ok: true, skipped: 'state_changed' };
-  draft = processing.draft;
+  const aPath = dropboxAudioPath(trackId, ext);
+  const contentType = audioType(ext);
+  await beginOperation(db, {
+    trackId,
+    provider: 'dropbox',
+    objectKey: aPath,
+    objectType: 'audio',
+    accountId: account.id,
+    contentType,
+  });
+  try {
+    await uploadFile(db, env, account, aPath, bytes);
+    await completeOperation(db, { trackId, provider: 'dropbox', objectKey: aPath, sizeBytes: bytes.length });
+  } catch (err) {
+    await failOperation(db, { trackId, provider: 'dropbox', objectKey: aPath, error: err.message });
+    await logFailure(db, { code: 'dropbox_upload_failed', category: 'dropbox_upload', stage: 'dropbox', trackId, message: err.message });
+    await checkAccount(db, env, account).catch(() => {});
+    throw new ImportError(`Dropbox upload failed: ${err.message}`, { code: 'dropbox_upload_failed' });
+  }
 
-  // Cover only: the audio is already stored. A failed cover upload is
-  // logged and the cover is dropped, never fatal (same rule as the
-  // shared upload core).
-  let coverPath = null;
-  let coverAccountId = null;
-  if (id3.cover) {
-    const cPath = dropboxCoverPath(draftId, coverExt(id3.cover.mime));
+  let cPath = null;
+  let cAccountId = null;
+  if (cover) {
+    cPath = dropboxCoverPath(trackId, imageExt(cover.mime));
     await beginOperation(db, {
-      trackId: draftId,
+      trackId,
+      provider: 'dropbox',
       objectKey: cPath,
       objectType: 'cover',
       accountId: account.id,
-      contentType: id3.cover.mime,
+      contentType: cover.mime,
     });
     try {
-      await uploadFile(db, env, account, cPath, id3.cover.data);
-      await completeOperation(db, { trackId: draftId, objectKey: cPath, sizeBytes: id3.cover.data.length });
-      coverPath = cPath;
-      coverAccountId = account.id;
+      await uploadFile(db, env, account, cPath, cover.data);
+      await completeOperation(db, { trackId, provider: 'dropbox', objectKey: cPath, sizeBytes: cover.data.length });
+      cAccountId = account.id;
     } catch (err) {
-      await failOperation(db, { trackId: draftId, objectKey: cPath, error: err.message });
-      console.error(JSON.stringify({ category: 'dropbox_cover', message: String(err.message).slice(0, 200) }));
+      await failOperation(db, { trackId, provider: 'dropbox', objectKey: cPath, error: err.message });
+      await logFailure(db, { code: 'dropbox_upload_failed', category: 'dropbox_cover', stage: 'dropbox', trackId, message: err.message });
+      cPath = null;
     }
   }
 
-  await db
-    .prepare(
-      `UPDATE tracks SET dropbox_account_id=?, dropbox_path=?, dropbox_cover_account_id=?, dropbox_cover_path=?, status='processing', updated_at=? WHERE id=?`
-    )
-    .bind(account.id, audioObj.object_key, coverAccountId, coverPath, nowIso(), draftId)
-    .run();
+  return { account, audioPath: aPath, coverPath: cPath, coverAccountId: cAccountId };
+}
 
-  const embedded = embeddedLyrics(id3);
-  const nextMeta = buildDraftMetadata({
-    resolved: resolved.values,
-    origin: resolved.origin,
-    durationSeconds: duration,
-    fileSizeBytes: audioObj.size_bytes ?? stored.file_size_bytes ?? null,
-    filename: stored.filename ?? null,
-    mimeType: stored.mime_type ?? null,
-    ext,
-    coverPresent: Boolean(id3.cover),
-    coverMime: id3.cover?.mime ?? null,
-  });
-  nextMeta.lyrics_present = Boolean(embedded);
-  nextMeta.lyrics_format = embedded?.format ?? null;
-  nextMeta.lyrics_source = embedded?.source ?? null;
-  nextMeta.lyrics_segments = embedded?.segments ?? null;
-  const lyricsText = embedded?.text ?? null;
-
-  // No Telegram preview message exists for admin-owned drafts: the
-  // draft is reviewed in the admin panel instead. Re-check state
-  // immediately before transitioning, as in the Telegram path.
-  const fresh = await getDraft(db, draftId);
-  if (!fresh || fresh.status !== 'processing') return { ok: true, skipped: 'state_changed' };
-
-  const reviewed = await transitionDraft(db, draftId, ['processing'], 'awaiting_review', {
-    metadataJson: JSON.stringify(nextMeta),
-    lyrics: lyricsText,
-    previewMessageId: null,
-  });
-  if (!reviewed.transitioned) return { ok: true, skipped: 'state_changed' };
-  return { ok: true, status: 'awaiting_review' };
+function imageExt(mime) {
+  if (/png/i.test(mime)) return 'png';
+  if (/webp/i.test(mime)) return 'webp';
+  return 'jpg';
 }
 
 export async function processDraft(env, draftId, meta = {}) {
@@ -262,25 +196,33 @@ export async function processDraft(env, draftId, meta = {}) {
     if (!started.transitioned) return { ok: true, skipped: 'state_changed' };
     draft = started.draft;
 
-    // Direct-upload drafts skip the Telegram download entirely: their
-    // audio is already stored in Dropbox (see processDirectUploadDraft).
-    if (draft.source === 'direct_upload') {
-      return processDirectUploadDraft(env, draft, meta);
-    }
-
     let bytes;
     try {
       const file = await telegram.getFile(env, draft.telegram_file_id);
       bytes = await telegram.downloadFile(env, file.file_path);
     } catch (err) {
       if (err.code === 'file_too_large') {
+        await logFailure(db, {
+          code: 'telegram_download_failed',
+          category: 'telegram_download',
+          stage: 'download',
+          trackId: draftId,
+          message: err.message,
+        });
         return failDraftTerminal(
           env,
           draft,
           'file_too_large',
-          'This file is larger than about 20 MB, so Telegram cannot deliver it to the bot and it was not downloaded. Upload it in a browser instead: open the admin panel at /admin/ and use the direct upload form there (up to 100 MB). Telegram itself cannot deliver files over 20 MB.'
+          'This file is larger than about 20 MB, so Telegram cannot deliver it to the bot and it was not downloaded. Telegram itself cannot deliver files over 20 MB.'
         );
       }
+      await logFailure(db, {
+        code: 'telegram_download_failed',
+        category: 'telegram_download',
+        stage: 'download',
+        trackId: draftId,
+        message: err.message,
+      });
       throw err;
     }
 
@@ -291,25 +233,45 @@ export async function processDraft(env, draftId, meta = {}) {
         : detectAudioExtension(stored.mime_type, stored.filename);
 
     // Step 2: downloading -> processing. Tags, duration, deterministic
-    // metadata only — no AI completion, so provenance stays honest.
+    // metadata, then AI cleanup (never fatal, provenance only when the
+    // AI actually changed a value).
     const processing = await transitionDraft(db, draftId, ['downloading', 'processing'], 'processing');
     if (!processing.transitioned) return { ok: true, skipped: 'state_changed' };
     draft = processing.draft;
 
-    const { id3, duration, resolved } = analyzeAudio(bytes, ext, {
+    const analysis = analyzeAudio(bytes, ext, {
       durationSeconds: stored.duration_seconds ?? null,
       title: stored.telegram_title ?? null,
       performer: stored.telegram_performer ?? null,
       filename: stored.filename ?? null,
     });
-
-    if (duration != null && isPreview(duration, previewThreshold(env))) {
-      return failDraftTerminal(
-        env,
-        draft,
-        `preview_too_short: ${duration}s is at or below ${previewThreshold(env)}s`,
-        `This audio is ${duration} seconds long, at or below the ${previewThreshold(env)}-second preview threshold, so it cannot be imported.`
-      );
+    const { id3, duration } = analysis;
+    let resolved = analysis.resolved;
+    try {
+      const cleaned = await cleanMetadataWithAi(env, resolved.values, {
+        filename: stored.filename ?? null,
+        caption: stored.caption ?? null,
+        origin: resolved.origin,
+      });
+      if (cleaned.skipped) {
+        await logFailure(db, {
+          code: 'ai_metadata_failed',
+          category: 'ai_metadata',
+          stage: 'metadata',
+          trackId: draftId,
+          message: `AI metadata cleanup skipped: ${cleaned.skipped}`,
+        });
+      }
+      resolved = { values: cleaned.values, origin: cleaned.origin };
+    } catch (err) {
+      await logFailure(db, {
+        code: 'ai_metadata_failed',
+        category: 'ai_metadata',
+        stage: 'metadata',
+        trackId: draftId,
+        message: err.message,
+      });
+      // Fall back to the deterministic values; the import continues.
     }
 
     // Step 3: Dropbox upload (shared core; audio failure throws).
@@ -321,8 +283,6 @@ export async function processDraft(env, draftId, meta = {}) {
       .bind(uploaded.account.id, uploaded.audioPath, uploaded.coverAccountId, uploaded.coverPath, nowIso(), draftId)
       .run();
 
-    // Embedded lyrics only; transcription does not run for drafts.
-    const embedded = embeddedLyrics(id3);
     const nextMeta = buildDraftMetadata({
       resolved: resolved.values,
       origin: resolved.origin,
@@ -334,11 +294,6 @@ export async function processDraft(env, draftId, meta = {}) {
       coverPresent: Boolean(id3.cover),
       coverMime: id3.cover?.mime ?? null,
     });
-    nextMeta.lyrics_present = Boolean(embedded);
-    nextMeta.lyrics_format = embedded?.format ?? null;
-    nextMeta.lyrics_source = embedded?.source ?? null;
-    nextMeta.lyrics_segments = embedded?.segments ?? null;
-    const lyricsText = embedded?.text ?? null;
 
     // Re-check state immediately before sending: a concurrent job may
     // already have reached awaiting_review, and the preview must be sent
@@ -346,7 +301,7 @@ export async function processDraft(env, draftId, meta = {}) {
     const fresh = await getDraft(db, draftId);
     if (!fresh || fresh.status !== 'processing') return { ok: true, skipped: 'state_changed' };
 
-    const previewDraft = { ...fresh, metadata_json: JSON.stringify(nextMeta), lyrics: lyricsText };
+    const previewDraft = { ...fresh, metadata_json: JSON.stringify(nextMeta) };
     // Signed preview link for the owner (absolute URLs only: Telegram
     // rejects relative ones, and a missing/invalid origin must never
     // break the preview message itself). Best-effort: without a
@@ -365,7 +320,6 @@ export async function processDraft(env, draftId, meta = {}) {
     // Step 4: processing -> awaiting_review, only after the preview went out.
     const reviewed = await transitionDraft(db, draftId, ['processing'], 'awaiting_review', {
       metadataJson: JSON.stringify(nextMeta),
-      lyrics: lyricsText,
       previewMessageId: sent?.message_id ?? null,
     });
     if (!reviewed.transitioned) return { ok: true, skipped: 'state_changed' };
@@ -458,18 +412,14 @@ export async function publishDraft(env, draftId) {
         draftId
       )
       .run();
-    if (draft.lyrics) {
-      await saveLyrics(db, draftId, {
-        source: 'embedded',
-        format: meta.lyrics_format === 'line' ? 'line' : 'plain',
-        status: 'ready',
-        text: draft.lyrics,
-        segments: meta.lyrics_segments ?? null,
-        raw: null,
-        model: null,
-      });
-    }
   } catch (err) {
+    await logFailure(db, {
+      code: 'track_publish_failed',
+      category: 'publish',
+      stage: 'publish',
+      trackId: draftId,
+      message: err.message,
+    });
     await transitionDraft(db, draftId, ['publishing'], 'failed', {
       failureReason: String(err.message).slice(0, 500),
     });
@@ -482,33 +432,28 @@ export async function publishDraft(env, draftId) {
 }
 
 /**
- * Discards a draft. The draft is claimed first (awaiting_review ->
- * 'discarded'), so a concurrent approval cannot win after the file
- * deletion starts and a published track's files can never be deleted by
- * a discard. Only then are the stored Dropbox objects deleted (reusing
- * the Phase 2 cleanup path). If deletion fails, the draft is restored to
- * awaiting_review so the owner can retry, and the track row stays
- * 'deleting' for the cron retry.
+ * Discards a draft from awaiting_review or failed. The draft is claimed
+ * first, so a concurrent approval cannot win after the file deletion
+ * starts. Only then are the stored Dropbox objects deleted. If deletion
+ * fails, the draft is restored to its previous state so the owner can
+ * retry, and the track row stays 'deleting' for the cron retry.
  */
 export async function discardDraft(env, draftId) {
   const db = env.DB;
   const draft = await getDraft(db, draftId);
   if (!draft) return { ok: false, error: 'draft_not_found' };
   if (draft.status === 'discarded') return { ok: true, already: true };
-  if (draft.status !== 'awaiting_review') return { ok: false, error: 'invalid_state' };
+  if (!['awaiting_review', 'failed'].includes(draft.status)) return { ok: false, error: 'invalid_state' };
+  const previousStatus = draft.status;
 
-  const claimed = await transitionDraft(db, draftId, ['awaiting_review'], 'discarded', {
+  const claimed = await transitionDraft(db, draftId, [previousStatus], 'discarded', {
     pendingEdit: null,
   });
   if (!claimed.transitioned) return { ok: false, error: 'invalid_state' };
 
   const cleanup = await cleanupTrack(env, draftId);
   if (!cleanup.ok) {
-    // Best-effort restore: the files are still there, so the draft goes
-    // back to awaiting review. If the restore itself loses a race, the
-    // draft stays 'discarded' while the track stays 'deleting' (the cron
-    // still retries the deletion); nothing becomes visible either way.
-    await transitionDraft(db, draftId, ['discarded'], 'awaiting_review');
+    await transitionDraft(db, draftId, ['discarded'], previousStatus);
     return { ok: false, error: 'cleanup_failed', failures: cleanup.failures || [] };
   }
   return { ok: true, status: 'discarded' };

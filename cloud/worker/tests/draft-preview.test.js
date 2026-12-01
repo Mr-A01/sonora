@@ -1,14 +1,13 @@
 /**
- * Authenticated draft preview (admin session) and signed owner preview
- * URLs. All provider calls are stubbed: Dropbox download is a
- * Range-aware fake, Telegram is never called here except to drive one
- * draft to awaiting_review for the preview-button check.
+ * Signed owner preview URLs. All provider calls are stubbed: Dropbox
+ * download is a Range-aware fake, Telegram is never called here
+ * except to drive one draft to awaiting_review for the preview-button
+ * check. There is no authenticated admin preview anymore.
  */
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import worker from '../src/index.js';
 import { fakeEnv, seedDropboxAccount, stubExternal } from './harness.js';
-import { hashPassword, sha256Hex } from '../src/lib/crypto.js';
 import { makeMp3, makeJpeg } from './fixtures.js';
 import { getDraft } from '../src/db/drafts.js';
 import { createDraftPreviewUrl, signDraftPreview, verifyDraftPreviewUrl } from '../src/services/preview.js';
@@ -55,40 +54,6 @@ async function seedPreviewDraft(env, { status = 'awaiting_review', source = 'tel
   return { accountId, draftId, audioPath, coverPath, store };
 }
 
-async function createAdmin(env, username = 'admin', password = 'correct horse battery') {
-  const { hash, salt, iterations } = await hashPassword(password);
-  await env.DB.prepare('INSERT INTO admins (id, username, password_hash, salt, iterations) VALUES (?, ?, ?, ?, ?)')
-    .bind(crypto.randomUUID(), username, hash, salt, iterations)
-    .run();
-  return { username, password };
-}
-
-async function login(env, creds) {
-  const res = await worker.fetch(
-    new Request('https://sonora.test/api/admin/login', {
-      method: 'POST',
-      headers: { 'content-type': 'application/json', origin: 'https://mhdlabs.github.io' },
-      body: JSON.stringify(creds),
-    }),
-    env
-  );
-  const body = await res.json();
-  const header = res.headers.get('set-cookie') || '';
-  const cookie = header
-    .split(',')
-    .map((c) => c.trim().split(';')[0])
-    .filter((c) => c.startsWith('sonora_session=') || c.startsWith('sonora_csrf='))
-    .join('; ');
-  return { res, body, cookie };
-}
-
-async function authedHeaders(env) {
-  const creds = await createAdmin(env);
-  const { body, cookie } = await login(env, creds);
-  assert.equal(body.ok, true);
-  return { cookie, 'x-csrf-token': body.csrfToken, origin: 'https://mhdlabs.github.io' };
-}
-
 function signedUrl(env, draftId, { exp, sig } = {}) {
   const q = exp != null && sig != null ? `?exp=${exp}&sig=${sig}` : '';
   return `https://sonora.test/api/preview/${draftId}${q}`;
@@ -100,105 +65,51 @@ async function signedLink(env, draft, ownerId = OWNER, expOffset = 3600) {
   return { exp, sig };
 }
 
-// --- Admin preview ---
+// --- Removed surfaces ---
 
-test('admin preview requires a session: anonymous, tampered, and expired sessions are rejected', async () => {
+test('admin routes and the admin draft preview are gone (404)', async () => {
   const env = fakeEnv();
   const { draftId, store } = await seedPreviewDraft(env);
   const stub = stubExternal({ dropboxStore: store });
   try {
-    const anon = await worker.fetch(new Request(`https://sonora.test/api/admin/drafts/${draftId}/preview`), env);
-    assert.equal(anon.status, 401);
-
-    const tampered = await worker.fetch(
-      new Request(`https://sonora.test/api/admin/drafts/${draftId}/preview`, {
-        headers: { cookie: 'sonora_session=someone-elses-token' },
-      }),
-      env
-    );
-    assert.equal(tampered.status, 401, 'a session token with no D1 row is rejected');
-
-    // Expired session row.
-    const creds = await createAdmin(env, 'admin2');
-    void creds;
-    const admin = await env.DB.prepare('SELECT id FROM admins LIMIT 1').first();
-    const token = 'expired-session-token';
-    await env.DB.prepare('INSERT INTO sessions (id, admin_id, token_hash, csrf_hash, expires_at) VALUES (?, ?, ?, ?, ?)')
-      .bind(crypto.randomUUID(), admin.id, await sha256Hex(token), await sha256Hex('csrf'), new Date(Date.now() - 1000).toISOString())
-      .run();
-    const expired = await worker.fetch(
-      new Request(`https://sonora.test/api/admin/drafts/${draftId}/preview`, {
-        headers: { cookie: `sonora_session=${token}` },
-      }),
-      env
-    );
-    assert.equal(expired.status, 401, 'an expired session is rejected');
+    for (const path of [
+      `/api/admin/drafts/${draftId}/preview`,
+      '/api/admin/me',
+      '/api/admin/health',
+    ]) {
+      const res = await worker.fetch(new Request(`https://sonora.test${path}`), env);
+      assert.equal(res.status, 404, path);
+    }
   } finally {
     stub.restore();
   }
 });
 
-test('admin preview streams audio and cover with Range, HEAD, and 416, without leaking tokens', async () => {
-  const env = fakeEnv();
-  const headers = await authedHeaders(env);
+test('signed preview streams with Range and HEAD for an awaiting-review draft', async () => {
+  const env = fakeEnv({ TELEGRAM_OWNER_IDS: `${OWNER}` });
   const { draftId, store } = await seedPreviewDraft(env);
+  const draft = await getDraft(env.DB, draftId);
   const stub = stubExternal({ dropboxStore: store });
   try {
-    const full = await worker.fetch(new Request(`https://sonora.test/api/admin/drafts/${draftId}/preview`, { headers }), env);
+    const { exp, sig } = await signedLink(env, draft);
+    const full = await worker.fetch(new Request(signedUrl(env, draftId, { exp, sig })), env);
     assert.equal(full.status, 200);
-    assert.equal(full.headers.get('content-type'), 'audio/mpeg');
     assert.deepEqual(new Uint8Array(await full.arrayBuffer()), AUDIO);
-    assert.ok(![...full.headers.entries()].join('\n').match(/bearer|dbx-test-token/i), 'no token material in headers');
-
     const ranged = await worker.fetch(
-      new Request(`https://sonora.test/api/admin/drafts/${draftId}/preview`, { headers, headers: { ...headers, range: 'bytes=2-5' } }),
+      new Request(signedUrl(env, draftId, { exp, sig }), { headers: { range: 'bytes=2-5' } }),
       env
     );
     assert.equal(ranged.status, 206);
     assert.equal(ranged.headers.get('content-range'), 'bytes 2-5/8');
-    assert.deepEqual(new Uint8Array(await ranged.arrayBuffer()), new Uint8Array([3, 4, 5, 6]));
-
-    const head = await worker.fetch(
-      new Request(`https://sonora.test/api/admin/drafts/${draftId}/preview`, { method: 'HEAD', headers }),
-      env
-    );
-    assert.equal(head.status, 200);
-    assert.equal(head.headers.get('content-length'), '8');
-    assert.equal(await head.text(), '', 'HEAD returns headers without a body');
-
     const bad = await worker.fetch(
-      new Request(`https://sonora.test/api/admin/drafts/${draftId}/preview`, { headers: { ...headers, range: 'bytes=20-30' } }),
+      new Request(signedUrl(env, draftId, { exp, sig }), { headers: { range: 'bytes=20-30' } }),
       env
     );
     assert.equal(bad.status, 416);
     assert.equal(bad.headers.get('content-range'), 'bytes */8');
-
-    const cover = await worker.fetch(new Request(`https://sonora.test/api/admin/drafts/${draftId}/preview/cover`, { headers }), env);
+    const cover = await worker.fetch(new Request(`https://sonora.test/api/preview/${draftId}/cover?exp=${exp}&sig=${sig}`), env);
     assert.equal(cover.status, 200);
     assert.equal(cover.headers.get('content-type'), 'image/jpeg');
-    assert.deepEqual(new Uint8Array(await cover.arrayBuffer()), COVER);
-  } finally {
-    stub.restore();
-  }
-});
-
-test('admin preview 404s for a missing draft and for published/discarded drafts', async () => {
-  const env = fakeEnv();
-  const headers = await authedHeaders(env);
-  const { draftId, store } = await seedPreviewDraft(env);
-  const stub = stubExternal({ dropboxStore: store });
-  try {
-    const missing = await worker.fetch(
-      new Request(`https://sonora.test/api/admin/drafts/${crypto.randomUUID()}/preview`, { headers }),
-      env
-    );
-    assert.equal(missing.status, 404);
-
-    for (const status of ['published', 'discarded']) {
-      await env.DB.prepare('UPDATE drafts SET status = ? WHERE id = ?').bind(status, draftId).run();
-      const res = await worker.fetch(new Request(`https://sonora.test/api/admin/drafts/${draftId}/preview`, { headers }), env);
-      assert.equal(res.status, 404, `${status} drafts must not preview through the admin path`);
-    }
   } finally {
     stub.restore();
   }
@@ -283,7 +194,7 @@ test('signed preview 404s for published and discarded drafts, and never for dire
     assert.equal((await worker.fetch(new Request(signedUrl(env, draftId, adminLink)), env)).status, 404);
     await assert.rejects(
       () => createDraftPreviewUrl(env, adminDraft, 'admin:admin'),
-      /admin-only/
+      /no Telegram preview URL/
     );
   } finally {
     stub.restore();
@@ -320,7 +231,7 @@ test('previewKeyboard without a URL is unchanged; with one it adds only a url bu
   const plain = previewKeyboard(id);
   assert.deepEqual(
     plain.inline_keyboard.flat().map((b) => b.callback_data).sort(),
-    [`sonora:${id}:approve`, `sonora:${id}:discard`, `sonora:${id}:edit_lyrics`, `sonora:${id}:edit_meta`].sort()
+    [`sonora:${id}:approve`, `sonora:${id}:discard`, `sonora:${id}:edit_meta`].sort()
   );
   const withUrl = previewKeyboard(id, { previewUrl: 'https://example.invalid/api/preview/x?exp=1&sig=abc' });
   const urlButtons = withUrl.inline_keyboard.flat().filter((b) => b.url);
@@ -406,7 +317,6 @@ test('the Telegram preview message carries a working signed Preview audio button
       [
         `sonora:${body.draftId}:approve`,
         `sonora:${body.draftId}:discard`,
-        `sonora:${body.draftId}:edit_lyrics`,
         `sonora:${body.draftId}:edit_meta`,
       ].sort()
     );

@@ -49,21 +49,15 @@ export function createTestDb() {
 }
 
 /** Scriptable AI binding for deterministic tests. */
-export function fakeAi({ transcript = 'سلام دنیا', cleaned = null, fail = false } = {}) {
+export function fakeAi({ cleaned = null, fail = false } = {}) {
+  // Scriptable AI.run stub for metadata cleanup only. There is no
+  // transcription/whisper path anymore; the default returns JSON with
+  // no usable metadata fields, so cleanup leaves values unchanged.
   return {
     async run(model, payload) {
       if (fail) throw new Error('AI unavailable');
-      if (String(model).includes('whisper')) {
-        return {
-          text: transcript,
-          segments: [
-            { start: 0, end: 2.5, text: transcript },
-            { start: 2.5, end: 5, text: 'دوباره' },
-          ],
-        };
-      }
       if (cleaned !== null) return { choices: [{ message: { content: cleaned } }] };
-      return { choices: [{ message: { content: '{"segments":[{"id":"seg-0","text":"سلام دنیا"}]}' } }] };
+      return { choices: [{ message: { content: '{}' } }] };
     },
   };
 }
@@ -165,6 +159,9 @@ export function stubExternal({
     }
     if (u.includes('/getMe')) {
       return jsonResponse({ ok: true, result: { id: 1, username: 'sonora_test_bot' } });
+    }
+    if (u.includes('/getWebhookInfo')) {
+      return jsonResponse({ ok: true, result: { url: 'https://sonora-cloud.test.workers.dev/api/telegram/webhook', pending_update_count: 0, last_error_message: null } });
     }
 
     if (u.includes('/getFile')) {

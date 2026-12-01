@@ -19,13 +19,21 @@ function readConfig() {
   return JSON.parse(raw);
 }
 
-test('admin assets directory exists and contains the SPA', () => {
+test('no web admin: no assets binding and no admin SPA files', () => {
   const config = readConfig();
-  assert.ok(config.assets?.directory, 'assets.directory must be configured');
-  const dir = join(workerDir, config.assets.directory);
-  assert.ok(existsSync(dir) && statSync(dir).isDirectory(), `${config.assets.directory} must be a directory`);
-  assert.ok(existsSync(join(dir, 'admin', 'index.html')), 'admin/index.html must exist');
-  assert.ok(existsSync(join(dir, 'admin', 'admin.js')), 'admin/admin.js must exist');
+  assert.equal(config.assets, undefined, 'the assets binding must be removed with the web admin');
+  assert.ok(!existsSync(join(workerDir, 'public', 'admin')), 'public/admin must not exist');
+  assert.deepEqual(Object.keys(config.vars || {}).sort(), ['ALLOWED_ORIGINS', 'PUBLIC_WORKER_URL'], 'only the two public vars remain');
+});
+
+test('migration 0005 adds ordering, pending edits, OAuth columns and error codes', () => {
+  assert.ok(existsSync(join(workerDir, 'migrations', '0005_telegram_only.sql')));
+  const sql = readFileSync(join(workerDir, 'migrations', '0005_telegram_only.sql'), 'utf8');
+  assert.match(sql, /owner_sequences/);
+  assert.match(sql, /pending_edits/);
+  assert.match(sql, /owner_sequence/);
+  assert.match(sql, /ADD COLUMN code TEXT/);
+  assert.doesNotMatch(sql, /DROP TABLE/);
 });
 
 test('worker entrypoint and migrations exist', () => {
