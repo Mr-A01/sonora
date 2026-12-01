@@ -129,13 +129,13 @@ async function seedDraft(env, { status = 'awaiting_review', ownerSequence = 1, m
 
 // --- Menu / command parsing (pure) ---
 
-test('main menu has the six specified buttons in three rows', () => {
+test('main menu has the five specified buttons in three rows (no Settings button: no real settings exist)', () => {
   assert.deepEqual(
     MAIN_MENU.keyboard.map((row) => row.map((b) => b.text)),
     [
       ['🎵 Library', '📥 Import Queue'],
       ['☁️ Dropbox', '📊 Status'],
-      ['⚙️ Settings', '❓ Help'],
+      ['❓ Help'],
     ]
   );
   assert.equal(MAIN_MENU.is_persistent, true);
@@ -147,6 +147,7 @@ test('reply-keyboard labels map to commands; unknown text maps to nothing', () =
   assert.deepEqual(parseCommand('☁️ Dropbox'), { command: '/dropbox', arg: '' });
   assert.deepEqual(parseCommand('📊 Status'), { command: '/status', arg: '' });
   assert.deepEqual(parseCommand('❓ Help'), { command: '/help', arg: '' });
+  assert.equal(parseCommand('⚙️ Settings'), null, 'no Settings button exists, so the label maps to nothing');
   assert.deepEqual(parseCommand('/library Aurora'), { command: '/library', arg: 'Aurora' });
   assert.deepEqual(parseCommand('/STATUS'), { command: '/status', arg: '' });
   assert.equal(parseCommand('hello'), null);

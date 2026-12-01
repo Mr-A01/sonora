@@ -9,7 +9,7 @@ export const MAIN_MENU = {
   keyboard: [
     [{ text: '🎵 Library' }, { text: '📥 Import Queue' }],
     [{ text: '☁️ Dropbox' }, { text: '📊 Status' }],
-    [{ text: '⚙️ Settings' }, { text: '❓ Help' }],
+    [{ text: '❓ Help' }],
   ],
   resize_keyboard: true,
   is_persistent: true,
@@ -21,7 +21,6 @@ export const MENU_LABEL_COMMANDS = {
   '📥 Import Queue': '/queue',
   '☁️ Dropbox': '/dropbox',
   '📊 Status': '/status',
-  '⚙️ Settings': '/help',
   '❓ Help': '/help',
 };
 

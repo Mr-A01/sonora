@@ -35,11 +35,10 @@ stored in Dropbox and published as a live catalog for the player.
   `window.SONORA_API` is set; otherwise it uses the static, empty
   `audio/manifest.json`.
 - **Telegram-only management** — a persistent reply-keyboard menu
-  (Library, Import Queue, Dropbox, Status, Settings, Help) and commands
+  (Library, Import Queue, Dropbox, Status, Help) and commands
   `/start`, `/help`, `/dropbox`, `/queue`, `/library`, `/status`,
   `/errors`, `/cancel`, guarded by an owner allowlist that fails closed.
-  Settings currently shows the help text. There is no web management
-  interface of any kind.
+  There is no web management interface of any kind.
 - **Owner drafts (Telegram DM)** — audio sent by an allowlisted owner in a
   private chat becomes a draft: a preview with per-field provenance
   (extracted / filename-derived / ai-suggested / user-confirmed) and

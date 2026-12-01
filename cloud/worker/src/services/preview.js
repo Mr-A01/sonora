@@ -50,8 +50,8 @@ export async function signDraftPreview(env, draftId, ownerId, exp) {
 
 /**
  * Builds the signed preview URL for a draft. `draft` is a D1 draft row
- * (or any object with `id` and `owner_id`). Direct-upload drafts are
- * admin-only and never get a Telegram signed URL. `nowSeconds` exists
+ * (or any object with `id` and `owner_id`). Legacy direct-upload drafts
+ * never get a Telegram signed URL. `nowSeconds` exists
  * only so tests can pin the expiry without waiting.
  */
 export async function createDraftPreviewUrl(env, draft, ownerId, { nowSeconds = Math.floor(Date.now() / 1000) } = {}) {

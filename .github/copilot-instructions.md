@@ -9,18 +9,21 @@ Details: [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md),
   no framework, no build step. Do not restructure it.
 - Cloudflare Worker lives in `cloud/worker/` and must stay independently
   buildable: `cd cloud/worker && npm test && npm run build`.
-- Admin SPA lives in `cloud/worker/public/admin/` and is served by the Worker
-  (`assets.directory = "./public"`). Do not create a second copy.
+- There is no web management UI and no admin SPA: Telegram is the only
+  management interface. Do not add one.
 - All technical documentation stays in the single root `docs/` directory.
 - Source and `wrangler.jsonc` override documentation; verify before assuming.
 
 Invariants that must not be weakened:
 
-- Queue messages carry `{ jobId, trackId }` only — never audio.
+- Queue messages carry identifiers only (`{ jobId, draftId }` /
+  `{ jobId, trackId }`) — never audio, tokens, or large payloads.
 - D1 is authoritative; publishing requires `status='ready'`, Dropbox audio
   `stored`, title, artist, and a non-null duration. Unknown duration is `NULL`, never `0`.
 - Deletion sets `status='deleting'` before any provider cleanup.
-- Lyrics timing is immutable; `manual_override = 1` blocks automated writes.
+- There is no lyrics or transcription processing: no Whisper, no Groq,
+  no transcript cleanup. Workers AI metadata cleanup is the only AI
+  step in the pipeline.
 - Provider calls happen only inside the Worker. Tests and builds must stay
   offline (mocked providers, `node:sqlite` D1 shim).
 - Never commit `.dev.vars`, real tokens, or generated artifacts

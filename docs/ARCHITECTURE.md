@@ -191,7 +191,7 @@ public media route, never this one.
 ### 4.3 Telegram UI: menu, commands, callbacks
 
 The persistent reply keyboard (`MAIN_MENU` in `src/services/menus.js`,
-`resize_keyboard`, `is_persistent`) has six buttons in three rows:
+`resize_keyboard`, `is_persistent`) has five buttons in three rows:
 
 | Button | Maps to |
 |---|---|
@@ -199,8 +199,11 @@ The persistent reply keyboard (`MAIN_MENU` in `src/services/menus.js`,
 | 📥 Import Queue | `/queue` |
 | ☁️ Dropbox | `/dropbox` |
 | 📊 Status | `/status` |
-| ⚙️ Settings | `/help` (no separate Settings screen exists) |
 | ❓ Help | `/help` |
+
+There is no Settings button: no real settings functionality exists (the
+legacy `settings` table is unused), so no decorative Settings entry is
+shown.
 
 `parseCommand` normalizes owner text: a reply-keyboard label, or a leading
 command with an optional argument. Commands always win over a pending edit

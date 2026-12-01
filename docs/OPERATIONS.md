@@ -117,36 +117,57 @@ credentials in local development (see DEVELOPMENT.md).
 
 ### CI deploy (normal path)
 
-`.github/workflows/cloudflare-production.yml` deploys on every push to
-`main` (pull requests run the test job only):
+`.github/workflows/cloudflare-production.yml` is one file that behaves
+differently by repository identity — there is no `pull_request_target`,
+and production secrets are referenced only inside the deploy job:
 
-1. **Test job** — frontend suites (`node --test tests/*.test.js`), Worker
-   install + Worker suites (`node --test tests/*.test.js`), then
-   `npm run build` (wrangler dry-run bundle check).
-2. **Deploy job** (push to `main` only) — validates that all seven required
-   GitHub Actions secrets are set (`CLOUDFLARE_API_TOKEN` plus the six
-   application secrets in §4), applies pending D1 migrations
-   (`wrangler d1 migrations apply sonora-cloud --remote`), writes the six
-   application secrets to a temporary file (mode `0600`, removed
-   afterwards), deploys with `wrangler deploy --secrets-file`, registers
-   and verifies the Telegram webhook (§6), and verifies deployed health
-   (`d1`, `queues`, `telegram` checks `ok`) and that the manifest returns
-   a `tracks` array.
+- **Pull requests (any repository)** — the test job only: frontend
+  suites (`node --test tests/*.test.js`), Worker install + Worker
+  suites, then `npm run build` (wrangler dry-run bundle check). No
+  secrets are reachable.
+- **Fork (`MHDLabs/sonora`)** — pushes to `main` and manual dispatch
+  also run the test job only. The deploy job requires
+  `github.repository == 'Mr-A01/sonora'`, so the fork can never deploy
+  Production, apply remote D1 migrations, or call Telegram `setWebhook`.
+  The fork is for development, validation, and PRs only.
+- **Upstream (`Mr-A01/sonora`)** — a push to `main`, or a manual
+  dispatch from `main`, runs the full pipeline in order: (1) secret
+  validation, (2) tests + build (via the test job), (3) remote D1
+  migrations, (4) Worker deploy, (5) Telegram webhook registration,
+  (6) webhook verification via `getWebhookInfo`, (7) `/api/health`
+  check, (8) `/api/manifest.json` check, (9) a report of the deployed
+  URL + commit. Each stage is a separate step; a final `if: always()`
+  summary names exactly which stage failed and fails the run — a later
+  smoke-test failure is never reported as success.
+
+Production deployment requires the secrets in the `Mr-A01/sonora`
+repository settings: `CLOUDFLARE_API_TOKEN` plus the six application
+secrets in §4. `CLOUDFLARE_ACCOUNT_ID` is non-secret configuration set
+in the deploy job env. Do not configure production secrets on the
+fork; the fork workflow never reads them.
 
 ### Manual workflow-file application (required before the next deploy)
 
-The workflow file change in this refactor — removing the obsolete secrets
-and narrowing webhook registration to `message` + `callback_query` — is
-committed locally in this repository but **cannot be pushed through the
-snapshot route used for the code**, so the copy on the hosting remote
-still has the old workflow. Before the next deploy, the owner must apply
-the workflow file change manually: copy the committed
-`.github/workflows/cloudflare-production.yml` from this repository over
-the remote copy (or apply the same edits to the remote file) and confirm
-the obsolete secrets are gone and `allowed_updates` lists only `message`
-and `callback_query`. Until that is done, a deploy from the remote will
-run the old workflow, including registering the webhook for updates the
-Worker now ignores. Do not deploy from the remote until the file matches.
+Workflow files cannot be pushed through the snapshot route used for
+the code, so the copy on the fork remote still has the old workflow —
+the one that required the obsolete `ADMIN_BOOTSTRAP_TOKEN` (and
+`GROQ_API_KEY`) and tried to deploy from the fork, which is why the
+latest fork run failed at secret validation. The committed file in
+this repository additionally removes those secrets, narrows webhook
+registration to `message` + `callback_query`, gates deployment on
+upstream repository identity, fixes the health-check origin extraction,
+and splits the smoke tests into separately named stages with a
+stage-naming summary. Before the fork validation can pass, the owner
+must apply the committed file manually to the fork: copy the committed
+`.github/workflows/cloudflare-production.yml` from this repository
+over the remote copy (GitHub web UI: open the file on the `main`
+branch → Edit → replace the entire contents → Commit directly to
+`main`; or push from a local checkout) and confirm the obsolete
+secrets are gone, the deploy `if:` checks `github.repository`, and
+`allowed_updates` lists only `message` and `callback_query`. Merging
+the PR then carries the same file into upstream `main`. Until the fork
+copy matches, a run from the fork will use the old workflow. Do not
+deploy from the fork.
 
 ### Manual deploy (owner's machine)
 
