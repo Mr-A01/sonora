@@ -65,10 +65,25 @@ function makeFakeContext(options = {}) {
       if (options.throwSource) throw new Error('createMediaElementSource failed');
       const n = new FakeNode('mediaSource', ctx); created.sources.push(n); return n;
     },
-    createGain() { const n = gainNode(ctx); created.gains.push(n); return n; },
+    createGain() {
+      if (options.throwGainAt && created.gains.length + 1 === options.throwGainAt) throw new Error('createGain failed');
+      const n = gainNode(ctx); created.gains.push(n); return n;
+    },
     createBiquadFilter() { const n = biquadNode(ctx); created.biquads.push(n); return n; },
     createChannelSplitter(n) { const s = new FakeNode('splitter', ctx); s.channels = n; created.splitters.push(s); return s; },
-    createChannelMerger(n) { const m = new FakeNode('merger', ctx); m.channels = n; created.mergers.push(m); return m; },
+    createChannelMerger(n) {
+      const m = new FakeNode('merger', ctx); m.channels = n;
+      /* Match the Web Audio spec: these ChannelMergerNode properties are fixed. */
+      Object.defineProperty(m, 'channelCount', {
+        configurable: true, get() { return 1; },
+        set(value) { if (value !== 1) { const e = new Error('ChannelMergerNode channelCount is immutable'); e.name = 'InvalidStateError'; throw e; } },
+      });
+      Object.defineProperty(m, 'channelCountMode', {
+        configurable: true, get() { return 'explicit'; },
+        set(value) { if (value !== 'explicit') { const e = new Error('ChannelMergerNode channelCountMode is immutable'); e.name = 'InvalidStateError'; throw e; } },
+      });
+      created.mergers.push(m); return m;
+    },
     createStereoPanner() { const n = new FakeNode('stereoPanner', ctx); n.pan = new FakeParam(0); created.stereoPanners.push(n); return n; },
     createPanner() {
       const n = new FakeNode('panner', ctx);
@@ -149,6 +164,26 @@ test('init builds exactly one graph, resumes a suspended context, and exposes th
   // Second init for the same element must not build a second graph.
   EQ.init(el);
   assert.equal(created.sources.length, 1, 'no second graph on re-init');
+});
+
+test('ChannelMergerNode uses its spec-fixed channel properties without aborting audio init', () => {
+  const { FakeAudioContext, created } = makeFakeContext();
+  const { EQ } = loadEQ({ fakeAC: FakeAudioContext });
+  EQ.init({ playbackRate: 1, preservesPitch: true });
+  assert.equal(EQ.ready, true, 'the real immutable ChannelMergerNode properties must not abort graph creation');
+  assert.equal(created.mergers.length, 1);
+  assert.equal(created.mergers[0].channelCount, 1);
+  assert.equal(created.mergers[0].channelCountMode, 'explicit');
+});
+
+test('if DSP graph construction fails after source creation, raw audio remains connected to output', () => {
+  const { FakeAudioContext, created, ctx } = makeFakeContext({ throwGainAt: 1 });
+  const { EQ } = loadEQ({ fakeAC: FakeAudioContext });
+  EQ.init({ playbackRate: 1, preservesPitch: true });
+  assert.equal(EQ.ready, false, 'failed DSP init is reported as not ready');
+  assert.equal(created.sources.length, 1);
+  assert.ok(hasConn(created.sources[0], ctx.destination), 'source falls back directly to destination');
+  assert.equal(ctx.resumeCalls, 1, 'fallback context is resumed');
 });
 
 test('channel routing: single chain source to destination, meters are a tap only', () => {
