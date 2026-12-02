@@ -55,7 +55,7 @@ test('service worker never caches media, and is Range-safe by pass-through', () 
   assert.ok(!sw.includes('/api/admin/'), 'no admin path reference remains');
   assert.ok(!/cache\.put\(req/.test(sw.replace(/cache\.put\(req, copy\)/, '')) || sw.includes('cache.put(req, copy)'),
     'only the shell fetch path writes the cache');
-  assert.ok(sw.includes('audio/manifest.json'), 'catalog fallback preserved');
+  assert.ok(!sw.includes('audio/manifest.json'), 'no bundled static catalog fallback remains');
   assert.ok(!sw.includes('range'), 'no Range header handling (pass-through keeps 206 working)');
 });
 

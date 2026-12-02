@@ -33,22 +33,26 @@ flowchart LR
 
 ## 2. Root website ↔ Worker
 
-The player is build-free. `index.html` sets `window.SONORA_API` (empty by
-default). `loadManifest()` in `js/app.js`:
+The player is build-free and production-only. `index.html` configures
+`window.SONORA_API` to the deployed Cloudflare Worker. `loadManifest()`
+in `js/app.js` performs one request to
+`${SONORA_API}/api/manifest.json`:
 
-1. If `SONORA_API` is set, `GET ${SONORA_API}/api/manifest.json`.
-2. If the remote request *fails*, `GET audio/manifest.json` (static, empty)
-   is tried once. If the remote request succeeds with zero tracks,
-   `loadManifest()` returns early and the static file is **not** fetched —
-   an empty remote catalog stays empty (verified in code; preserved).
-3. Non-empty results are merged into `ARTISTS`/`ALBUMS` via
-   `mergeManifestTrack()`, which derives stable slugs from artist/album names.
+- A successful response must contain a `tracks` array. Only entries
+  with the required published-track fields are merged into the catalog.
+- A successful empty array is a valid empty catalog.
+- A network, HTTP, or schema failure is shown as a catalog-unavailable
+  state. The client never reads a static manifest or substitutes demo data.
+- The service worker does not intercept or cache the cross-origin Worker
+  request. Its app-shell cache is versioned so older cached UI is invalidated.
 
-`GET /api/manifest.json` selects only `status='ready' AND deleted_at IS NULL AND
-dropbox_path IS NOT NULL`, ordered by `ready_at DESC, id DESC`, capped at 2000
-rows. `file` and `cover` are URLs to the Worker media endpoints
-(`<PUBLIC_WORKER_URL>/api/media/<trackId>` and `.../cover`), never storage
-URLs. Requests get CORS headers only when the `Origin` is in
+`mergeManifestTrack()` derives stable slugs from the published
+artist/album names. The manifest endpoint selects only
+`status='ready' AND deleted_at IS NULL AND dropbox_path IS NOT NULL`,
+ordered by `ready_at DESC, id DESC`, capped at 2000 rows. `file` and
+`cover` are URLs to the Worker media endpoints
+(`<PUBLIC_WORKER_URL>/api/media/<trackId>` and `.../cover`), never
+storage URLs. Requests get CORS headers only when the `Origin` is in
 `ALLOWED_ORIGINS`.
 
 Audio and covers are served by `GET|HEAD /api/media/<trackId>` (audio) and
@@ -742,8 +746,8 @@ player installs under a GitHub Pages subpath, with the SONORA theme
 colours and generated PNG icons. `sw.js` caches only the app shell
 (HTML/CSS/JS/manifest/icons). It never intercepts media requests
 (Range/206 behaviour is preserved by pass-through), never caches API
-responses beyond the manifest fallback, and uses network-first for
-`/api/manifest.json` with the static manifest as fallback. Offline, only
+responses. Requests to the live catalog pass directly to the Worker;
+there is no static manifest or demo-data fallback. Offline, only
 the shell is usable; the cloud catalog and remote media are not claimed
 to be offline. Cache cleanup on activation deletes only outdated caches
 owned by SONORA (the `sonora-` prefix); unrelated caches under the same
@@ -768,8 +772,8 @@ the static upload of `.` matches the current static site.
 AppImage target only, CSP allowing the player's CDN fonts/images and
 `blob:` media), and an empty `capabilities/default.json` (no fs/shell
 plugins). `scripts/stage-desktop.mjs` (Node, no bundler) copies only
-`index.html`, `css/`, `js/`, `icons/`, `audio/manifest.json`,
-`manifest.webmanifest` and `sw.js` into `desktop/dist`; the web root
+`index.html`, `css/`, `js/`, `icons/`, `manifest.webmanifest` and
+`sw.js` into `desktop/dist`; the web root
 remains the single source of truth. No AppImage was built in this
 change (no Rust toolchain in the environment); see OPERATIONS §15.
 

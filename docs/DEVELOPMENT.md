@@ -34,7 +34,7 @@ The glob form runs all five suites in `tests/` (`audio-graph`, `audio`,
 audibility, PWA install and Tauri behaviour still need a real browser /
 build run — these tests do not claim them. Manual checks that remain:
 
-- Empty catalog startup, static manifest fallback, remote manifest load.
+- Empty catalog startup, production Worker manifest load, and explicit unavailable state when the Worker cannot be reached.
 - Play/pause, seek, volume, previous/next, shuffle, repeat, track end.
 - Local files: picker, drag-and-drop, remove/clear, seek, unsupported
   file error, no console errors.
@@ -53,15 +53,17 @@ python3 -m http.server 8080     # http://localhost:8080
 npx serve .
 ```
 
-Point it at a deployed backend by setting the global before `js/app.js` loads
-(edit `index.html`, or inject it in devtools):
+The production Worker URL is configured in `index.html`. For local development,
+change that value to the local Worker origin and set `ALLOWED_ORIGINS=http://localhost:8080`
+in `.dev.vars` before starting the Worker:
 
 ```html
 <script>window.SONORA_API = 'https://<worker-host>';</script>
 ```
 
-Unset (the committed state) → the player uses `audio/manifest.json`, which is
-empty. Checks that matter for site changes:
+There is no static manifest fallback. If the Worker cannot be reached, the
+player displays an unavailable state rather than demo or stale catalog data.
+Checks that matter for site changes:
 
 - The page loads with an empty catalog and no console errors.
 - Nav, search, and player render (catalog-independent UI).
@@ -69,9 +71,9 @@ empty. Checks that matter for site changes:
   `<base href="./">` so GitHub Pages sub-paths work. The PWA manifest
   and service worker use relative `./` URLs for the same reason; do
   not change them to root-absolute paths.
-- If you change `js/data.js` or `audio/manifest.json`, keep the JSON strict and
-  keep the `tracks` array shape (`id`, `file`, `title`, `artist`, `album`,
-  optional `year`, `genre`, `duration`, `cover`).
+- Published music metadata comes from the Worker manifest. Keep the contract
+  shape (`id`, `file`, `title`, `artist`, `album`, optional `year`, `genre`,
+  `duration`, `cover`) aligned with `cloud/worker/src/routes/public.js`.
 
 ## Worker: install, test, build
 

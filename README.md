@@ -13,8 +13,8 @@ stored in Dropbox and published as a live catalog for the player.
 
 ## ✨ Features
 
-- **Player** — real audio playback, playlists, library, local stats, ID3
-  tags and embedded artwork read in the browser.
+- **Player** — real playback from published releases, personal library
+  (liked tracks, saved releases and history), ID3 tags and embedded artwork.
 - **Audio Studio** — one unified Web Audio graph: enhanced 10-band EQ
   (per-band frequency/Q, draggable response curve), bass/treble tone,
   preamp, limiter, Mid/Side stereo width, balance, playback speed with
@@ -31,9 +31,9 @@ stored in Dropbox and published as a live catalog for the player.
 - **Desktop** — Tauri 2 Linux scaffolding in `src-tauri/` (AppImage
   target). Not built in this environment; see
   [`docs/OPERATIONS.md`](docs/OPERATIONS.md) §15.
-- **Cloud catalog** — the player reads `GET /api/manifest.json` when
-  `window.SONORA_API` is set; otherwise it uses the static, empty
-  `audio/manifest.json`.
+- **Production catalog** — the player reads only the configured Cloudflare
+  Worker `GET /api/manifest.json`. There is no bundled catalog or demo-audio
+  fallback; only published, ready tracks appear.
 - **Telegram-only management** — an inline-keyboard menu
   (Music Library, Add Music, Import Queue, Dropbox, Status, Settings,
   Help) that edits messages in place, and commands
@@ -59,7 +59,7 @@ stored in Dropbox and published as a live catalog for the player.
 | | |
 |---|---|
 | `index.html`, `css/`, `js/` | Static player. No framework, no bundler. |
-| `audio/manifest.json` | Offline fallback catalog (starts empty). |
+| `cloud/worker/src/routes/public.js` | Live published-track manifest and media URLs. |
 | `cloud/worker/` | Cloudflare Worker: routes, services, jobs, D1 migrations, tests. |
 | `docs/` | Agent-oriented technical documentation. |
 
