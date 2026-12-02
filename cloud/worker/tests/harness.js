@@ -177,6 +177,12 @@ export function stubExternal({
       photo: formPhoto,
     });
 
+    if (u.includes('/deleteMessage')) {
+      return jsonResponse({ ok: true, result: true });
+    }
+    if (u.includes('/editMessageCaption')) {
+      return jsonResponse({ ok: true, result: { message_id: parsedBody?.message_id ?? 4242 } });
+    }
     if (u.includes('/sendMessage') || u.includes('/editMessageText')) {
       return jsonResponse({ ok: true, result: { message_id: 4242, chat: { id: parsedBody?.chat_id ?? 0 } } });
     }

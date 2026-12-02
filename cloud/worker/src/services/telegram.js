@@ -71,6 +71,15 @@ export const telegram = {
       text,
       ...(replyMarkup ? { reply_markup: replyMarkup } : {}),
     }),
+  editMessageCaption: (env, chatId, messageId, caption, { replyMarkup = null } = {}) =>
+    call(env, 'editMessageCaption', {
+      chat_id: chatId,
+      message_id: messageId,
+      caption,
+      ...(replyMarkup ? { reply_markup: replyMarkup } : {}),
+    }),
+  deleteMessage: (env, chatId, messageId) =>
+    call(env, 'deleteMessage', { chat_id: chatId, message_id: messageId }),
   /**
    * Additive: replaces only the inline keyboard of an existing message,
    * leaving its text/caption untouched. Used by inline navigation so a

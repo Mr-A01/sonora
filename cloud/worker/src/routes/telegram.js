@@ -141,6 +141,55 @@ async function editCallbackMessage(env, cq, text, keyboard) {
 
 const EMPTY_KEYBOARD = { inline_keyboard: [] };
 
+const PUBLISH_SUCCESS_TEXT = '✅ Published successfully.';
+
+/**
+ * Closes the review preview after a confirmed publish. Photo previews
+ * use captions, so the fallback must not call editMessageText on them.
+ * Returns the resulting presentation so callers avoid sending duplicate
+ * success messages when the preview itself was replaced.
+ */
+async function closePublishedPreview(env, cq, draft) {
+  const chatId = cq.message?.chat?.id ?? draft?.telegram_chat_id;
+  const messageId = cq.message?.message_id ?? draft?.preview_message_id;
+  if (chatId == null || messageId == null) return 'missing';
+
+  try {
+    await telegram.deleteMessage(env, chatId, messageId);
+    return 'deleted';
+  } catch (err) {
+    console.error(JSON.stringify({
+      category: 'telegram_preview_delete_failed',
+      message: String(err.message).slice(0, 200),
+    }));
+  }
+
+  const isPhoto = Boolean(cq.message?.photo?.length || typeof cq.message?.caption === 'string');
+  try {
+    if (isPhoto) {
+      await telegram.editMessageCaption(env, chatId, messageId, PUBLISH_SUCCESS_TEXT, {
+        replyMarkup: EMPTY_KEYBOARD,
+      });
+    } else {
+      await telegram.editMessageText(env, chatId, messageId, PUBLISH_SUCCESS_TEXT, {
+        replyMarkup: EMPTY_KEYBOARD,
+      });
+    }
+    return 'replaced';
+  } catch (err) {
+    try {
+      await telegram.editMessageReplyMarkup(env, chatId, messageId, EMPTY_KEYBOARD);
+      return 'keyboard_removed';
+    } catch (fallbackError) {
+      console.error(JSON.stringify({
+        category: 'telegram_preview_close_failed',
+        message: String(fallbackError.message || err.message).slice(0, 200),
+      }));
+      return 'failed';
+    }
+  }
+}
+
 /** Sends the inline main menu as its own message. */
 async function sendMainMenu(env, chatId) {
   await replyText(env, chatId, MENU_TEXT, mainMenuKeyboard());
@@ -834,12 +883,7 @@ async function handleDraftCallback(env, cq, parsed) {
   if (parsed.action === 'approve') {
     if (draft.status === 'published') {
       await answerQuery(env, cq.id, 'Already published.');
-      await editPreviewMessage(
-        env,
-        draft,
-        buildPreviewText(draft, { heading: 'Published', footer: 'This track is now in the catalog.' }),
-        EMPTY_KEYBOARD
-      );
+      await closePublishedPreview(env, cq, draft);
       return;
     }
     if (draft.status === 'approved' || draft.status === 'publishing') {
@@ -852,14 +896,21 @@ async function handleDraftCallback(env, cq, parsed) {
     }
     await answerQuery(env, cq.id, 'Publishing…');
     const result = await publishDraft(env, draft.id);
-    if (result.ok) {
-      const updated = await getDraft(db, draft.id);
-      await editPreviewMessage(
-        env,
-        updated,
-        buildPreviewText(updated, { heading: 'Published', footer: 'This track is now in the catalog.' }),
-        EMPTY_KEYBOARD
-      );
+    const updated = await getDraft(db, draft.id);
+    const publishedTrack = await db
+      .prepare('SELECT status, deleted_at FROM tracks WHERE id = ?')
+      .bind(draft.id)
+      .first();
+    const isPublished =
+      updated?.status === 'published' &&
+      publishedTrack?.status === 'ready' &&
+      !publishedTrack.deleted_at;
+
+    if (isPublished) {
+      const previewState = await closePublishedPreview(env, cq, updated);
+      if (previewState !== 'replaced' && !result.already) {
+        await replyText(env, chatId, PUBLISH_SUCCESS_TEXT);
+      }
     } else if (result.error === 'missing_fields') {
       await replyText(env, chatId, `Before approval, fill in: ${result.missing.join(', ')}. Use Edit metadata.`);
     } else {
