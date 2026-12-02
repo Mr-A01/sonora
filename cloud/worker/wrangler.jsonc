@@ -8,7 +8,7 @@
     {
       "binding": "DB",
       "database_name": "sonora-cloud",
-      "database_id": "02a45d0a-e930-4d7a-95ed-d5ca77922d71",
+      "database_id": "ea9a3971-aa5a-4ca2-8cf2-585af04772bd",
       "migrations_dir": "migrations"
     }
   ],
