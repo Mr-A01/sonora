@@ -32,6 +32,8 @@ test('production UI exposes no demo-only sections or bundled audio fallbacks', (
   const app = read('js/app.js');
   const data = read('js/data.js');
   assert.ok(app.includes('var PAGES={home:pgHome,music:pgMusic,album:pgAlbum,library:pgLibrary};'), 'only production catalog pages are routable');
+  assert.ok(!app.includes("data-p=\\\"stats\\\""), 'removed profile/stats page has no navigation link');
+  assert.ok(!app.includes('Try “midnight”, “ambient”, “tokyo”'), 'no hard-coded demo search suggestions');
   assert.ok(!app.includes("var fb=['audio/track1.mp3'"), 'no bundled demo playback fallback');
   assert.ok(!data.includes("id:'st1'"), 'no fictional story dataset');
   assert.ok(!data.includes("id:'ev1'"), 'no fictional event dataset');
