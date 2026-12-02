@@ -47,6 +47,27 @@ test('parseRangeHeader handles open, suffix, and bounded ranges', () => {
   assert.equal(parseRangeHeader(null, 8), null);
 });
 
+test('cross-origin audio Range requests receive the required CORS headers', async () => {
+  const { env, trackId, stub } = await setup();
+  try {
+    const res = await worker.fetch(
+      new Request(`https://sonora.test/api/media/${trackId}`, {
+        headers: { origin: 'https://mhdlabs.github.io', range: 'bytes=0-3' },
+      }),
+      env
+    );
+    assert.equal(res.status, 206);
+    assert.equal(res.headers.get('access-control-allow-origin'), 'https://mhdlabs.github.io');
+    assert.match(res.headers.get('access-control-allow-headers') || '', /range/i);
+    assert.match(res.headers.get('access-control-allow-methods') || '', /HEAD/i);
+    assert.deepEqual(new Uint8Array(await res.arrayBuffer()), new Uint8Array([1, 2, 3, 4]));
+    assert.ok(stub.requests.some((r) => r.url.includes('/files/download')),
+      'the Worker must proxy the byte-range request to Dropbox');
+  } finally {
+    stub.restore();
+  }
+});
+
 test('full download returns 200 with the whole file and no storage credentials', async () => {
   const { env, trackId, stub } = await setup();
   try {
