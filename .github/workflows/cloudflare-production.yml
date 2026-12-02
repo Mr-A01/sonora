@@ -243,8 +243,53 @@ jobs:
           NODE
           )"
 
-          manifest="$(curl --fail-with-body --silent --show-error --retry 3 --retry-all-errors "$WORKER_URL/api/manifest.json")"
-          printf '%s' "$manifest" | jq -e '.tracks | type == "array"' >/dev/null
+          # Retry policy: transient network errors and HTTP 5xx only, up to
+          # 3 attempts. HTTP 404 (and any other 4xx) is a real routing or
+          # deployment defect and must fail immediately without retries —
+          # retrying it would only hide the failure behind a slow run and
+          # a misleading timeout. The status and body are captured
+          # separately so a 404 body is never mistaken for a success.
+          body_file="$(mktemp)"
+          status_file="$(mktemp)"
+          err_file="$(mktemp)"
+          status="0"
+          attempt=0
+          while [ "$attempt" -lt 3 ]; do
+            attempt=$((attempt + 1))
+            if curl --silent --show-error --output "$body_file" --write-out '%{http_code}' \
+              "$WORKER_URL/api/manifest.json" > "$status_file" 2> "$err_file"; then
+              status="$(cat "$status_file")"
+            else
+              status="0"
+              echo "Manifest request failed at the network layer (attempt $attempt/3): $(head -c 300 "$err_file")"
+            fi
+            if [ "$status" = "200" ]; then
+              break
+            fi
+            case "$status" in
+              4*)
+                echo "::error::Manifest endpoint returned HTTP $status (not retried: a 4xx response is a routing/deployment defect, not a transient error)."
+                break
+                ;;
+            esac
+            if [ "$attempt" -lt 3 ]; then
+              echo "Manifest check got HTTP ${status} (or a network error); retrying in 10s (attempt $attempt/3)..."
+              sleep 10
+            fi
+          done
+          if [ "$status" != "200" ]; then
+            # The manifest is public JSON, but the body is still truncated
+            # and stripped of control characters before printing, so a
+            # failure can never dump an unbounded or secret-shaped payload
+            # into the log.
+            sanitized="$(tr '\n\r' '  ' < "$body_file" | head -c 500)"
+            echo "::error::Manifest verification failed: HTTP $status. Response body (first 500 chars, sanitized): $sanitized"
+            rm -f "$body_file" "$status_file" "$err_file"
+            exit 1
+          fi
+          # jq runs only after HTTP 200 is confirmed.
+          jq -e '.tracks | type == "array"' "$body_file" >/dev/null
+          rm -f "$body_file" "$status_file" "$err_file"
           echo "Public manifest verified (tracks array present)."
 
       - name: Report deployed Worker version and URL
