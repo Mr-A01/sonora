@@ -26,6 +26,13 @@ test('no web admin: no assets binding and no admin SPA files', () => {
   assert.deepEqual(Object.keys(config.vars || {}).sort(), ['ALLOWED_ORIGINS', 'PUBLIC_WORKER_URL'], 'only the two public vars remain');
 });
 
+test('CORS allows both fork and upstream GitHub Pages origins', () => {
+  const config = readConfig();
+  const allowed = String(config.vars?.ALLOWED_ORIGINS || '').split(',').map((value) => value.trim());
+  assert.ok(allowed.includes('https://mhdlabs.github.io'));
+  assert.ok(allowed.includes('https://mr-a01.github.io'));
+});
+
 test('migration 0005 adds ordering, pending edits, OAuth columns and error codes', () => {
   assert.ok(existsSync(join(workerDir, 'migrations', '0005_telegram_only.sql')));
   const sql = readFileSync(join(workerDir, 'migrations', '0005_telegram_only.sql'), 'utf8');
