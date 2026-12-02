@@ -28,6 +28,6 @@
   "triggers": { "crons": ["*/15 * * * *"] },
   "vars": {
     "PUBLIC_WORKER_URL": "https://sonora-cloud.nvidiacs03.workers.dev",
-    "ALLOWED_ORIGINS": "https://mhdlabs.github.io"
+    "ALLOWED_ORIGINS": "https://mhdlabs.github.io,https://mr-a01.github.io"
   }
 }
