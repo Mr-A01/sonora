@@ -15,7 +15,6 @@ const entries = [
   'css',
   'js',
   'icons',
-  'audio/manifest.json',
   'manifest.webmanifest',
   'sw.js',
 ];
