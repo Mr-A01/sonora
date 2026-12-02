@@ -1,12 +1,12 @@
 /* SONORA service worker — app-shell cache only.
    Caches: HTML/CSS/JS/manifest/icons. Never caches audio
    (/media/*, audio/*, object URLs) or any
-   /api/* response body beyond the manifest fallback below.
+   /api/* response body.
    Media requests are explicitly passed through untouched so
    HTTP Range / partial responses keep working. */
 'use strict';
 var CACHE_PREFIX = 'sonora-';
-var CACHE = CACHE_PREFIX + 'shell-v1';
+var CACHE = CACHE_PREFIX + 'shell-v2';
 /* Only caches SONORA owns (CACHE_PREFIX) may be cleaned up.
    Cache Storage is shared per origin, so unrelated caches
    must never be deleted by this worker. */
@@ -51,17 +51,7 @@ self.addEventListener('fetch', function (event) {
   if (url.origin !== self.location.origin) return;
   /* Never intercept media (Range-safe). */
   if (isMediaRequest(url)) return;
-  /* Catalog API: network-first; on failure fall back to the
-     static manifest, which the player already treats as the
-     offline fallback. Never serve a stale catalog silently
-     as if it were fresh — the player re-renders only on a
-     non-empty result. */
-  if (url.pathname.endsWith('/api/manifest.json')) {
-    event.respondWith(fetch(req).catch(function () {
-      return fetch('audio/manifest.json').catch(function () { return new Response('{"tracks":[]}', { headers: { 'content-type': 'application/json' } }); });
-    }));
-    return;
-  }
+  /* Live catalog requests always pass directly to the Worker. */
   /* Only shell-listed URLs may use the cache. Any other
      same-origin GET passes through to the network and is
      never cached. */

@@ -40,7 +40,7 @@ function loadWorker(initialKeys) {
 
 test('activate deletes only outdated SONORA-owned caches', async () => {
   const keys = [
-    'sonora-shell-v1', // current: kept
+    'sonora-shell-v2', // current: kept
     'sonora-shell-v0', // outdated SONORA cache: deleted
     'sonora-legacy', // SONORA-owned, not current: deleted
     'other-app-cache-v1', // unrelated: kept
@@ -58,12 +58,12 @@ test('activate deletes only outdated SONORA-owned caches', async () => {
 test('ownedCacheKeys keeps the current cache and every unrelated name', () => {
   const { sandbox } = loadWorker([]);
   const kept = vm.runInContext(
-    "ownedCacheKeys(['sonora-shell-v1','sonora-shell-v0','other','sonora-x'], 'sonora-shell-v1')",
+    "ownedCacheKeys(['sonora-shell-v2','sonora-shell-v0','other','sonora-x'], 'sonora-shell-v2')",
     sandbox,
   );
   assert.deepEqual(kept, ['sonora-shell-v0', 'sonora-x']);
   assert.deepEqual(
-    vm.runInContext("ownedCacheKeys([], 'sonora-shell-v1')", sandbox),
+    vm.runInContext("ownedCacheKeys([], 'sonora-shell-v2')", sandbox),
     [],
   );
 });
