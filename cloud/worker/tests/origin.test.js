@@ -8,7 +8,6 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { validatePublicWorkerUrl } from '../src/lib/origin.js';
 import { authorizeUrl, dropboxRedirectUri } from '../src/services/dropbox.js';
-import { registerWebhook } from '../src/routes/telegram.js';
 import { fakeEnv } from './harness.js';
 
 test('validator accepts a real workers.dev origin and normalizes a trailing slash', () => {
@@ -60,7 +59,7 @@ test('Dropbox redirect URI is derived from the validated origin only', () => {
   const env = fakeEnv();
   assert.equal(
     dropboxRedirectUri(env),
-    'https://sonora-cloud.test.workers.dev/api/admin/dropbox/callback'
+    'https://sonora-cloud.test.workers.dev/api/dropbox/callback'
   );
   assert.throws(
     () => dropboxRedirectUri({ PUBLIC_WORKER_URL: 'https://sonora-cloud.example.workers.dev' }),
@@ -72,9 +71,9 @@ test('authorizeUrl derives its redirect URI and refuses a mismatched one', () =>
   const env = fakeEnv({ DROPBOX_APP_KEY: 'app-key' });
   const url = authorizeUrl(env, { state: 's1' });
   assert.match(url, /^https:\/\/www\.dropbox\.com\/oauth2\/authorize\?/);
-  assert.match(url, /redirect_uri=https%3A%2F%2Fsonora-cloud\.test\.workers\.dev%2Fapi%2Fadmin%2Fdropbox%2Fcallback/);
+  assert.match(url, /redirect_uri=https%3A%2F%2Fsonora-cloud\.test\.workers\.dev%2Fapi%2Fdropbox%2Fcallback/);
   assert.throws(
-    () => authorizeUrl(env, { state: 's1', redirectUri: 'https://evil.example/api/admin/dropbox/callback' }),
+    () => authorizeUrl(env, { state: 's1', redirectUri: 'https://evil.example/api/dropbox/callback' }),
     /PUBLIC_WORKER_URL/
   );
   assert.throws(
@@ -83,41 +82,7 @@ test('authorizeUrl derives its redirect URI and refuses a mismatched one', () =>
   );
 });
 
-test('registerWebhook refuses the placeholder without calling Telegram', async () => {
-  const env = fakeEnv();
-  let calls = 0;
-  const original = globalThis.fetch;
-  globalThis.fetch = async () => {
-    calls++;
-    return new Response(JSON.stringify({ ok: true, result: true }), { headers: { 'content-type': 'application/json' } });
-  };
-  try {
-    await assert.rejects(
-      () => registerWebhook(env, 'https://sonora-cloud.example.workers.dev'),
-      /PUBLIC_WORKER_URL/
-    );
-    assert.equal(calls, 0, 'no Telegram call may be made with a placeholder origin');
-
-    const url = await registerWebhook(env, 'https://sonora-cloud.test.workers.dev');
-    assert.equal(url, 'https://sonora-cloud.test.workers.dev/api/telegram/webhook');
-    assert.equal(calls, 1);
-  } finally {
-    globalThis.fetch = original;
-  }
-});
-
-test('registerWebhook falls back to env.PUBLIC_WORKER_URL and still validates it', async () => {
-  const env = fakeEnv({ PUBLIC_WORKER_URL: 'https://sonora-cloud.example.workers.dev' });
-  const original = globalThis.fetch;
-  let calls = 0;
-  globalThis.fetch = async () => {
-    calls++;
-    return new Response('{}', { headers: { 'content-type': 'application/json' } });
-  };
-  try {
-    await assert.rejects(() => registerWebhook(env), /PUBLIC_WORKER_URL/);
-    assert.equal(calls, 0);
-  } finally {
-    globalThis.fetch = original;
-  }
+test('no webhook registration helper remains: the webhook URL is registered by the deploy workflow', async () => {
+  const src = await import('node:fs').then((fs) => fs.readFileSync(new URL('../src/routes/telegram.js', import.meta.url), 'utf8'));
+  assert.doesNotMatch(src, /registerWebhook/);
 });

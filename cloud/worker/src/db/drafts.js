@@ -30,6 +30,7 @@ const MUTABLE_COLUMNS = new Set([
   'pending_edit',
   'preview_message_id',
   'attempts',
+  'owner_sequence',
 ]);
 
 export async function getDraft(db, id) {
@@ -56,17 +57,20 @@ export async function getPendingEditDraft(db, chatId, ownerId) {
     .first();
 }
 
-export const DRAFT_SOURCES = ['telegram_dm', 'direct_upload'];
+export const DRAFT_SOURCES = ['telegram_dm'];
 
-export async function createDraft(db, { id, ownerId, fileId, chatId, messageId, idempotencyKey, source = 'telegram_dm' }) {
-  if (!DRAFT_SOURCES.includes(source)) throw new Error(`unknown draft source: ${source}`);
+export async function createDraft(db, { id, ownerId, fileId, chatId, messageId, idempotencyKey, source = 'telegram_dm', ownerSequence = null }) {
+  // Only Telegram DM drafts may be created. Legacy 'direct_upload'
+  // rows may exist in D1 (schema CHECK unchanged), but no code path
+  // creates them anymore; anything else is rejected here.
+  if (source !== 'telegram_dm') throw new Error(`unknown draft source: ${source}`);
   const row = await db
     .prepare(
-      `INSERT INTO drafts (id, owner_id, telegram_file_id, telegram_chat_id, telegram_message_id, source, status, idempotency_key)
-       VALUES (?, ?, ?, ?, ?, ?, 'received', ?)
+      `INSERT INTO drafts (id, owner_id, telegram_file_id, telegram_chat_id, telegram_message_id, source, status, idempotency_key, owner_sequence)
+       VALUES (?, ?, ?, ?, ?, ?, 'received', ?, ?)
        RETURNING *`
     )
-    .bind(id, String(ownerId), fileId ?? null, chatId != null ? String(chatId) : null, messageId ?? null, source, idempotencyKey)
+    .bind(id, String(ownerId), fileId ?? null, chatId != null ? String(chatId) : null, messageId ?? null, source, idempotencyKey, ownerSequence)
     .first();
   return row;
 }

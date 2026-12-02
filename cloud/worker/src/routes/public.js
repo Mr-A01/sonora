@@ -40,21 +40,3 @@ export async function getManifest(env) {
   });
 }
 
-export async function getLyrics(env, trackId) {
-  const row = await env.DB.prepare(
-    `SELECT l.track_id, l.source, l.format, l.status, l.text, l.segments
-     FROM lyrics l JOIN tracks t ON t.id = l.track_id
-     WHERE l.track_id = ? AND t.status = 'ready' AND t.deleted_at IS NULL`
-  )
-    .bind(trackId)
-    .first();
-  if (!row) return fail(404, 'not_found', 'no lyrics for this track');
-  return json({
-    track_id: row.track_id,
-    source: row.source,
-    format: row.format,
-    status: row.status,
-    text: row.text,
-    segments: row.segments ? JSON.parse(row.segments) : null,
-  });
-}

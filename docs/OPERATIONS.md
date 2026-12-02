@@ -2,7 +2,8 @@
 
 Deployment and runtime reference for the cloud half. Every step runs against
 Cloudflare or on the deployed Worker — never against a local machine that cannot
-reach Telegram.
+reach Telegram. Management of a deployed Worker happens only in Telegram;
+there is no web management interface to open.
 
 ## 0. Verification vocabulary
 
@@ -13,7 +14,7 @@ Use these terms precisely; they are not interchangeable.
 | local tests passed | `npm test` in `cloud/worker`, all providers mocked, D1 via `node:sqlite` |
 | bundle builds | `npm run build` (`wrangler deploy --dry-run`) succeeded |
 | provider connectivity verified | `GET /api/health` on the deployed Worker returned `ok` for that provider |
-| production end-to-end verified | a real file went Telegram → Dropbox → `status='ready'` → present in `/api/manifest.json` |
+| production end-to-end verified | a real file went Telegram → Dropbox → `status='ready'` → present in `/api/manifest.json` → playable with seeking in the player |
 
 Only the first two are covered by this repository's automated checks.
 
@@ -27,10 +28,9 @@ Bindings declared in `cloud/worker/wrangler.jsonc`:
 | `IMPORT_QUEUE` | Queue producer | `sonora-import` |
 | consumer | Queue | `sonora-import` → DLQ `sonora-import-dlq`, batch 5, timeout 30 s, `max_retries` 3 |
 | `AI` | Workers AI | — |
-| `assets` | Static assets | `./public` (admin SPA) |
 | cron | Trigger | `*/15 * * * *` |
 
-Create them once:
+There is no assets binding and no storage binding. Create the resources once:
 
 ```bash
 cd cloud/worker
@@ -51,59 +51,125 @@ cd cloud/worker
 npm run migrate:remote
 ```
 
-Three migrations exist: `migrations/0001_init.sql`,
-`migrations/0002_dropbox_only.sql`, `migrations/0003_drafts.sql`, and
-`migrations/0004_direct_upload_drafts.sql` (widens the `drafts.source`
-CHECK to admit `direct_upload` drafts created by the admin upload path;
-it rebuilds the table with no other change and preserves existing rows).
-Together they create `admins`,
+Five migrations exist: `migrations/0001_init.sql`,
+`migrations/0002_dropbox_only.sql`, `migrations/0003_drafts.sql`,
+`migrations/0004_direct_upload_drafts.sql`, and
+`migrations/0005_telegram_only.sql`. Together they create `admins`,
 `sessions`, `sources`, `telegram_updates`, `tracks`, `track_storage`, `jobs`,
 `lyrics`, `dropbox_accounts`, `oauth_states`, `audit_log`, `error_log`,
-`settings`. Migration 0002 restricts `track_storage.provider` to
-`'dropbox'`, adds the `object_type`/account/content-type columns, drops the
-legacy `audio_key`/`cover_key` columns, and adds the Dropbox cover columns
-and account-identity columns. The catalog starts empty; `GET /api/manifest.json` returns
+`settings`, plus (in 0005) `owner_sequences` and `pending_edits`.
+
+- Migration 0002 restricts `track_storage.provider` to `'dropbox'`, adds
+  the `object_type`/account/content-type columns, drops the legacy
+  `audio_key`/`cover_key` columns, and adds the Dropbox cover columns
+  and account-identity columns.
+- Migration 0004 widens the `drafts.source` CHECK to admit the legacy
+  browser-upload source value. It rebuilds the table with no other change
+  and preserves existing rows. No current code path creates such drafts.
+- Migration 0005 is additions only: `owner_sequences` +
+  `drafts.owner_sequence`, the `pending_edits` table, `owner_id`/`chat_id`/
+  `purpose`/`used_at` columns on `oauth_states`, and `error_log.code`.
+  Nothing is dropped and no existing constraint is altered; legacy tables
+  and columns are retained unused (see §14).
+
+The catalog starts empty; `GET /api/manifest.json` returns
 `{"tracks": []}` until a track is `ready`.
 
-Never edit an applied migration. Add `0004_*.sql` (or the next free number).
+Never edit an applied migration. Add `0006_*.sql` (or the next free number).
 
 ## 3. Non-secret variables (`vars`)
 
 | Var | Default in repo | Meaning |
 |---|---|---|
-| `PUBLIC_WORKER_URL` | placeholder | Deployed Worker origin, no trailing slash. Used for webhook registration, the Dropbox redirect URI, and as the origin prefix for manifest `file`/`cover` URLs. |
-| `ALLOWED_ORIGINS` | `https://mhdlabs.github.io` | Comma-separated exact origins allowed to call `/api/admin/*`. Also the CORS allowlist. |
-| `TRANSCRIPTION_PROVIDER` | `cloudflare` | `cloudflare` or `groq`. Groq also requires `GROQ_API_KEY`. |
-| `CF_WHISPER_MODEL` | `@cf/openai/whisper-large-v3-turbo` | Whisper model id. |
-| `CLEANUP_MODEL` | `@cf/qwen/qwen3.8-27b` | Transcript-cleanup model id. Also probed by health. |
-| `METADATA_MODEL` | `@cf/qwen/qwen3.8-27b` | Metadata completion model id. |
-| `PREVIEW_MAX_SECONDS` | `30` | Reject tracks at or below this duration. Non-numeric/≤0 falls back to 30. |
-| `TRANSCRIBE_ON_IMPORT` | `true` | `false` disables automatic transcription only. Embedded SYLT/USLT lyrics are still extracted; unidentified containers are never transcribed. |
+| `PUBLIC_WORKER_URL` | deployed Worker origin | Deployed Worker origin, no trailing slash. Used for webhook registration, the Dropbox redirect URI, and as the origin prefix for manifest `file`/`cover` URLs. |
+| `ALLOWED_ORIGINS` | `https://mhdlabs.github.io` | Comma-separated exact origins allowed CORS headers on public GET routes. |
+| `METADATA_MODEL` | *(not set)* | Optional Workers AI model override for metadata cleanup. When unset, the default in `src/services/ai.js` is used. |
 
-Model IDs and prices change. Verify availability in the Workers AI catalog before
-changing them, then check `workers_ai` in `/api/health`.
+No other variables exist. In particular there is no variable for any other
+AI provider, no storage URL variable (the manifest points at the Worker
+media endpoints `/api/media/{id}`), and no feature flag for optional
+pipeline stages. Model IDs change; verify availability in the Workers AI
+catalog before changing the default, then check `workers_ai` in
+`/api/health`.
 
 ## 4. Secrets
+
+Six secrets, set as Worker secrets (never as `vars`, never committed):
 
 ```bash
 cd cloud/worker
 npx wrangler secret put TELEGRAM_BOT_TOKEN
 npx wrangler secret put TELEGRAM_WEBHOOK_SECRET    # 16+ random chars, enforced
-npx wrangler secret put TOKEN_ENCRYPTION_KEY       # any long random string (SHA-256 → AES-GCM key)
-npx wrangler secret put ADMIN_BOOTSTRAP_TOKEN      # 24+ random chars, one-time
+npx wrangler secret put TELEGRAM_OWNER_IDS         # comma-separated numeric Telegram user ids; fail closed when unset
 npx wrangler secret put DROPBOX_APP_KEY
 npx wrangler secret put DROPBOX_APP_SECRET
-npx wrangler secret put TELEGRAM_OWNER_IDS      # comma-separated numeric Telegram user ids; fail closed when unset
-npx wrangler secret put GROQ_API_KEY               # optional; only with TRANSCRIPTION_PROVIDER=groq
+npx wrangler secret put TOKEN_ENCRYPTION_KEY       # any long random string (SHA-256 → AES-GCM key)
 ```
 
-Generate with `openssl rand -base64 32`. `.dev.vars.example` holds placeholders
-only; a real `.dev.vars` is git-ignored.
+Generate random values with `openssl rand -base64 32`. `.dev.vars.example`
+holds placeholders only; a real `.dev.vars` is git-ignored.
 
-For `wrangler dev`, copy `.dev.vars.example` to `.dev.vars` and fill it. Never
-commit it.
+For `wrangler dev`, copy `.dev.vars.example` to `.dev.vars` and fill it with
+placeholder values for local work. Never commit it, and do not use live
+credentials in local development (see DEVELOPMENT.md).
 
 ## 5. Deploy
+
+### CI deploy (normal path)
+
+`.github/workflows/cloudflare-production.yml` is one file that behaves
+differently by repository identity — there is no `pull_request_target`,
+and production secrets are referenced only inside the deploy job:
+
+- **Pull requests (any repository)** — the test job only: frontend
+  suites (`node --test tests/*.test.js`), Worker install + Worker
+  suites, then `npm run build` (wrangler dry-run bundle check). No
+  secrets are reachable.
+- **Fork (`MHDLabs/sonora`)** — pushes to `main` and manual dispatch
+  also run the test job only. The deploy job requires
+  `github.repository == 'Mr-A01/sonora'`, so the fork can never deploy
+  Production, apply remote D1 migrations, or call Telegram `setWebhook`.
+  The fork is for development, validation, and PRs only.
+- **Upstream (`Mr-A01/sonora`)** — a push to `main`, or a manual
+  dispatch from `main`, runs the full pipeline in order: (1) secret
+  validation, (2) tests + build (via the test job), (3) remote D1
+  migrations, (4) Worker deploy, (5) Telegram webhook registration,
+  (6) webhook verification via `getWebhookInfo`, (7) `/api/health`
+  check, (8) `/api/manifest.json` check, (9) a report of the deployed
+  URL + commit. Each stage is a separate step; a final `if: always()`
+  summary names exactly which stage failed and fails the run — a later
+  smoke-test failure is never reported as success.
+
+Production deployment requires the secrets in the `Mr-A01/sonora`
+repository settings: `CLOUDFLARE_API_TOKEN` plus the six application
+secrets in §4. `CLOUDFLARE_ACCOUNT_ID` is non-secret configuration set
+in the deploy job env. Do not configure production secrets on the
+fork; the fork workflow never reads them.
+
+### Manual workflow-file application (required before the next deploy)
+
+Workflow files cannot be pushed through the snapshot route used for
+the code, so the copy on the fork remote still has the old workflow —
+the one that required the obsolete `ADMIN_BOOTSTRAP_TOKEN` (and
+`GROQ_API_KEY`) and tried to deploy from the fork, which is why the
+latest fork run failed at secret validation. The committed file in
+this repository additionally removes those secrets, narrows webhook
+registration to `message` + `callback_query`, gates deployment on
+upstream repository identity, fixes the health-check origin extraction,
+and splits the smoke tests into separately named stages with a
+stage-naming summary. Before the fork validation can pass, the owner
+must apply the committed file manually to the fork: copy the committed
+`.github/workflows/cloudflare-production.yml` from this repository
+over the remote copy (GitHub web UI: open the file on the `main`
+branch → Edit → replace the entire contents → Commit directly to
+`main`; or push from a local checkout) and confirm the obsolete
+secrets are gone, the deploy `if:` checks `github.repository`, and
+`allowed_updates` lists only `message` and `callback_query`. Merging
+the PR then carries the same file into upstream `main`. Until the fork
+copy matches, a run from the fork will use the old workflow. Do not
+deploy from the fork.
+
+### Manual deploy (owner's machine)
 
 ```bash
 cd cloud/worker
@@ -111,60 +177,39 @@ npm run build      # optional dry run
 npx wrangler deploy
 ```
 
-### Two-step `PUBLIC_WORKER_URL` flow (required)
+### Two-step `PUBLIC_WORKER_URL` flow (required on a fresh setup)
 
-`wrangler.jsonc` ships `PUBLIC_WORKER_URL` as an example placeholder, and
-the real deployed origin is not known before the first deploy. The code
-refuses to build the Dropbox OAuth redirect URI or the Telegram webhook
-URL from a placeholder, `http://`, or pathed value
+The code refuses to build the Dropbox OAuth redirect URI or the Telegram
+webhook URL from a placeholder, `http://`, or pathed value
 (`validatePublicWorkerUrl` in `src/lib/origin.js` throws a clear error
 naming the variable and the fix), so a wrong destination can never be
-silently registered. Deploy in two steps:
+silently registered. On a fresh setup, deploy in two steps:
 
 1. Deploy once with the placeholder. Capture the real origin from the
    deploy output (e.g. `https://sonora-cloud.<subdomain>.workers.dev`).
 2. Set `PUBLIC_WORKER_URL` to that exact origin in `wrangler.jsonc`
    (https, no trailing slash, no path), commit, and redeploy.
 
-Until step 2 is done, Dropbox **Connect account** returns `503
-not_configured` and webhook registration fails with the same clear
-error, and the manifest `file`/`cover` URLs carry the placeholder
-origin. Dropbox OAuth and webhook registration require the real origin;
-nothing else needs it. Never invent or guess the origin, and never
-commit a guessed value.
+Until step 2 is done, Dropbox **Connect** fails and webhook registration
+fails with the same clear error, and the manifest `file`/`cover` URLs
+carry the placeholder origin. Dropbox OAuth and webhook registration
+require the real origin; nothing else needs it. Never invent or guess the
+origin, and never commit a guessed value. On the current setup the real
+origin is already set; this flow matters when the Worker is recreated
+under a new origin.
 
 ### Rollback
 
 Redeploy the previous commit (`git checkout <sha> && npx wrangler deploy`,
 then restore the branch checkout). Migrations are additive and are never
 edited after being applied, so a code rollback does not roll back the D1
-schema or any D1 data. If the rollback crosses a webhook-secret rotation,
-re-register the webhook afterwards (see §6).
+schema or any D1 data (see §14 for what is retained). If the rollback
+crosses a webhook-secret rotation, re-register the webhook afterwards
+(see §6).
 
-## 6. Telegram webhook
+## 6. Telegram webhook and owner management
 
-### Source allowlist (required before the first import)
-
-A chat can import music only after it is registered. Unregistered chats are
-acknowledged but ignored (`ignored: "source_unknown"`), so nothing is stored.
-
-Admin UI: **Sources** → enter the numeric chat id (e.g. `-1001234567890`) →
-**Register source**. Or with an authenticated session + CSRF header:
-
-```bash
-curl -X POST https://<worker>/api/admin/sources \
-  -H "Cookie: sonora_session=...; sonora_csrf=..." \
-  -H "x-csrf-token: ..." -H "Origin: https://<worker>" \
-  -H 'content-type: application/json' \
-  -d '{"chat_id":"-1001234567890","title":"Sonora Channel"}'
-```
-
-Registration is idempotent: re-posting an existing chat re-enables it without
-resetting its ordering counter. Find the chat id by forwarding a channel post to
-a bot that echoes `chat.id`, or from the `update` JSON in Worker logs. The webhook
-itself never registers a chat and never calls Telegram for discovery.
-
-### Owner DM drafts (approval required, nothing auto-publishes)
+### Owner allowlist (required before the first import)
 
 Set the owner allowlist as a secret before any DM ingestion can work:
 
@@ -173,243 +218,242 @@ npx wrangler secret put TELEGRAM_OWNER_IDS   # e.g. 123456789,987654321
 ```
 
 `TELEGRAM_OWNER_IDS` is a comma-separated list of numeric Telegram user
-ids. When it is unset, empty, or malformed, DM ingestion and draft
-callbacks are disabled for everyone (fail closed) — there is no default
-owner. Non-owners who message the bot receive only a generic refusal.
+ids, read at request time. When it is unset, empty, or malformed, DM
+ingestion and draft callbacks are disabled for everyone (fail closed) —
+there is no default owner. Non-owners who message the bot receive only a
+generic refusal. Groups and channels can never import: non-private updates
+are ignored with a `200` and no reply, and no registration step exists or
+is needed. The webhook never enrolls anyone on its own.
 
-Flow: an owner sends an audio file in a private chat with the bot → a
-draft is created and processed (download → tags → Dropbox upload, no AI
-completion, no transcription) → the owner receives one preview message
-with per-field provenance and Approve / Edit metadata / Edit lyrics /
-Discard buttons. Approval is always explicit: only pressing Approve
-publishes the track (`status='ready'`, visible in `/api/manifest.json`).
-Editing is a two-step reply flow (field keyboard, then a reply value;
-`/cancel` stops it). Discarding deletes the stored Dropbox objects.
+### Webhook registration
 
-Limits that apply to drafts: Telegram Bot API downloads are capped at
-about 20 MB — oversized files are refused with an honest message and
-never downloaded; the refusal points owners at the admin direct-upload
-page (`/admin/`, up to 100 MB — see §7). Audio at or below the
-`PREVIEW_MAX_SECONDS` threshold (30 s
-default) is rejected in processing. Draft state lives in the `drafts`
-table (migration 0003, extended by 0004 for direct-upload drafts); see
-`docs/ARCHITECTURE.md` §4.1 for the state
-machine. Re-register the webhook after deploying this change so
-`callback_query` updates are delivered (see below).
+The CI deploy job (§5) registers the webhook after every deploy: it calls
+`setWebhook` with `url = <PUBLIC_WORKER_URL>/api/telegram/webhook`,
+`secret_token = TELEGRAM_WEBHOOK_SECRET`,
+`allowed_updates = ["message", "callback_query"]`, and
+`drop_pending_updates: false`, then verifies with `getWebhookInfo` that
+the registered URL matches. It refuses when the secret is shorter than 16
+characters or `PUBLIC_WORKER_URL` is not a valid `https://` origin.
 
-### Webhook
+Manual fallback (owner's machine, secrets in environment, never pasted
+into a command line that gets logged):
 
-Register from the admin **Health** tab ("Register webhook"), which requires a
-live session, or call the API with a session cookie + CSRF header. The Worker
-calls `setWebhook` with `secret_token = TELEGRAM_WEBHOOK_SECRET` and
-`allowed_updates = ["message","channel_post","callback_query"]`. It refuses when the secret is
-shorter than 16 characters or `PUBLIC_WORKER_URL` is not `https://`.
+```bash
+curl --fail --silent --show-error -X POST \
+  "https://api.telegram.org/bot${TELEGRAM_BOT_TOKEN}/setWebhook" \
+  -H 'content-type: application/json' \
+  -d "{\"url\": \"${PUBLIC_WORKER_URL}/api/telegram/webhook\", \"secret_token\": \"${TELEGRAM_WEBHOOK_SECRET}\", \"allowed_updates\": [\"message\", \"callback_query\"], \"drop_pending_updates\": false}"
+```
 
 Verification after registering:
 
 1. `GET /api/health` → `telegram.ok === true` and `webhook_url` equals
    `<PUBLIC_WORKER_URL>/api/telegram/webhook`.
-2. Post a real audio file to the channel. Expected: `tracks.status` moves
-   `pending → processing → ready|needs_review`, and a `jobs` row reaches
-   `succeeded`.
-3. `GET /api/manifest.json` contains the track only when it is `ready`.
+2. In Telegram, `/status` (owner only) shows the same report, including
+   `Owner configured: yes`.
+3. Send a real audio file in the owner DM. Expected: a receipt reply, then
+   a preview message when the draft reaches `awaiting_review`.
+4. `GET /api/manifest.json` contains the track only after approval, when
+   it is `ready`.
 
 If Telegram is unreachable from the Worker, `/api/health` reports
 `telegram.ok === false` with the real error — do not assume success.
 
-## 7. Administrator bootstrap
+### Owner draft flow (approval required, nothing auto-publishes)
 
-```bash
-curl -X POST https://<worker>/api/admin/bootstrap \
-  -H 'content-type: application/json' \
-  -H "x-bootstrap-token: $ADMIN_BOOTSTRAP_TOKEN" \
-  -d '{"username":"admin","password":"a-long-unique-password"}'
-```
+Flow: an owner sends an audio file in a private chat with the bot → a
+draft is created and processed (download → tags/duration → Workers AI
+metadata cleanup → Dropbox upload) → the owner receives one preview
+message with per-field provenance and Approve / Edit metadata / Discard
+buttons, plus a signed 1-hour preview link when one can be built. Approval
+is always explicit: only pressing Approve publishes the track
+(`status='ready'`, visible in `/api/manifest.json`). Editing is a two-step
+reply flow (field keyboard, then a reply value; `/cancel` stops it).
+Discarding deletes the stored Dropbox objects. Failed drafts are retried
+only from `/queue` (Retry button); a failed draft never blocks later
+drafts from the same owner.
 
-Constraints enforced in code: bootstrap is disabled when `ADMIN_BOOTSTRAP_TOKEN`
-is unset; the token must be ≥ 24 chars; it refuses if any admin row exists;
-password must be ≥ 12 chars. Remove the secret afterwards:
+Limits that apply to drafts: Telegram Bot API downloads are capped at
+about 20 MB — oversized files are refused with an honest message and
+never downloaded, and there is no other upload path. There is no
+minimum-duration rejection. A draft whose duration is unknown cannot be
+approved (title, artist, and a known duration are required) and duration
+is not an editable field, so such a draft can only be retried or
+discarded. Draft state lives in the `drafts` table (migrations 0003 and
+0005); see `docs/ARCHITECTURE.md` §4 for the state machine and the
+Telegram UI.
 
-```bash
-npx wrangler secret delete ADMIN_BOOTSTRAP_TOKEN
-```
-
-Admin UI: `https://<worker>/admin/` (served by the Worker from
-`cloud/worker/public/admin/`, same origin, so cookies are first-party). If you
-also host it elsewhere, set `window.SONORA_API_BASE` before `admin.js` loads and
-add that exact origin to `ALLOWED_ORIGINS`. Third-party-cookie blocking breaks
-that setup; same-origin is the supported path.
-
-What the panel covers:
-
-- **Dashboard** (`GET /api/admin/dashboard`): track counts by status, job
-  counts (the queue health observable from D1 — the Queue binding exposes
-  no depth metric), draft counts by status, stored-object totals from
-  `track_storage` grouped by Dropbox account, a Dropbox account summary
-  (identity, health, quota, last verified), the latest 20 `error_log`
-  entries, recent tracks, and recent audit actions. No tokens appear in
-  any dashboard response.
-- **Tracks**: search by title/artist/album/id, filter by status, edit
-  metadata with the same validation as the Telegram owner-edit flow (NFC
-  normalization, per-field length limits, year 1900–2100, control
-  characters rejected, overlong values rejected rather than truncated),
-  edit lyrics (manual override), retry, and delete with the explicit
-  `x-confirm-delete` header plus background Dropbox cleanup.
-- **Drafts**: lists `awaiting_review` and `failed` drafts; Approve and
-  Discard reuse the Telegram draft state machine (`publishDraft` /
-  `discardDraft`) with the admin session as actor. Approval uses only the
-  stored draft metadata — the request body is ignored. Discard deletes
-  the draft's Dropbox files exactly like the Telegram discard path.
-  Each row has a **Preview** link to the authenticated draft preview
-  (`GET /api/admin/drafts/{id}/preview`).
-- **Upload**: direct browser upload of an audio file (up to 100 MiB)
-  to Dropbox via upload sessions, creating an admin-owned
-  `direct_upload` draft for review in **Drafts**. The alternative for
-  files Telegram cannot deliver (over ~20 MB). Uploads are streamed,
-  never buffered whole; a failed upload leaves no stored object.
-- **Dropbox**: account list shows identity (`account_id`, `display_name`),
-  health, quota, and `last_verified_at`. `POST
-  /api/admin/dropbox/accounts/:id/verify` re-runs the account check
-  (`/check` is an alias). `POST .../disconnect` disables the account and
-  invalidates its stored tokens; it **never deletes Dropbox files and
-  never touches `track_storage` rows** (`DELETE` on the account is an
-  alias for the same operation). Media serving already returns 503 for
-  disconnected accounts while leaving their objects intact.
-- **Login lockout**: 10 failed logins per IP in 15 minutes → `429`, even
-  with the correct password. Failure responses never say whether the
-  username exists. Sessions expire after 12 h and can be revoked via
-  Sign out; tampered, expired, or revoked session cookies are rejected.
-
-## 8. Dropbox OAuth app
+## 7. Dropbox OAuth app
 
 1. Create an app at <https://www.dropbox.com/developers/apps> — **Scoped access**,
    Full Dropbox or App folder.
 2. Scopes: `files.content.write`, `files.content.read`, `files.metadata.read`,
    `account_info.read`.
-3. Redirect URI: `https://<PUBLIC_WORKER_URL>/api/admin/dropbox/callback`.
-4. Set `DROPBOX_APP_KEY` / `DROPBOX_APP_SECRET` as Worker secrets.
-5. Admin → Dropbox → **Connect account**. `token_access_type=offline` is
-   requested; the refresh token is AES-GCM encrypted before it reaches D1.
-6. Run **Check** on the account to populate health and quota. Quota is cached —
-   account selection uses the last known values.
+3. Redirect URI — register **exactly**:
+   `<PUBLIC_WORKER_URL>/api/dropbox/callback`
+   (that is, `PUBLIC_WORKER_URL` + `/api/dropbox/callback`, with nothing
+   appended). The Worker derives this same value from the validated
+   origin; a mismatch fails the exchange.
+4. Set `DROPBOX_APP_KEY` / `DROPBOX_APP_SECRET` as Worker secrets (§4).
+5. In Telegram, the owner sends `/dropbox` → **Connect Dropbox**. The bot
+   replies with an authorize URL bound to a single-use state (10-minute
+   expiry, owner + chat bound). `token_access_type=offline` is requested;
+   the refresh token is AES-GCM encrypted before it reaches D1. The
+   browser callback answers only minimal plain text ("Dropbox connected.
+   You can close this window.") and the owner is notified in Telegram.
+   If the link expires or the state is unknown/replayed, the callback
+   answers `400` and the owner retries with a fresh `/dropbox` command.
+6. Run **Verify** on the account (`/dropbox` → Verify button) to populate
+   health and quota. Quota is cached — account selection uses the last
+   known values.
 
-Additional accounts can be connected; `pickAccount` chooses the smallest-usage
-account with room. There is no pooling of quotas across accounts.
+What `/dropbox` shows per account: a display status — `Disconnected`,
+`Not verified`, `Healthy`, or `Needs reconnect` — plus quota used/total
+when known and the last-verified time. **Disconnect** (with confirmation)
+disables the account and invalidates its stored tokens; it **never
+deletes Dropbox files and never touches `track_storage` rows**. Media
+serving already returns 503 for disconnected accounts while leaving their
+objects intact.
 
-## 9. Models
+Additional accounts can be connected the same way; `pickAccount` chooses
+the smallest-usage enabled account with room for the file. There is no
+pooling of quotas across accounts.
+
+## 8. Models
 
 | Stage | Default | Config |
 |---|---|---|
-| Speech-to-text | Workers AI Whisper `@cf/openai/whisper-large-v3-turbo` | `CF_WHISPER_MODEL` |
-| Transcript cleanup | Workers AI Qwen | `CLEANUP_MODEL` |
-| Metadata completion | Workers AI Qwen | `METADATA_MODEL` |
-| Optional STT | Groq `whisper-large-v3` | `GROQ_API_KEY`, `GROQ_WHISPER_MODEL`, `TRANSCRIPTION_PROVIDER=groq` |
+| Metadata cleanup | Workers AI `@cf/qwen/qwen3.8-27b` | `METADATA_MODEL` (optional override; not set in `wrangler.jsonc`) |
 
-Cleanup is best-effort: a rejected model response keeps the raw transcript and
-marks lyrics `needs_review`. Metadata AI only fills gaps and cannot invent a year.
+Cleanup is the only AI stage. It cleans/normalizes all six metadata
+fields, validates each field independently, preserves Persian/Unicode,
+and never invents a release year (an AI-suggested year is accepted only
+when the same year appears in the filename/caption evidence). A failed or
+invalid AI result keeps the deterministic values, records
+`ai_metadata_failed`, and never fails the import. The draft preview and
+the published track carry title/artist/album/year/genre only (see
+ARCHITECTURE §9). Verify the model id in the Workers AI catalog before
+changing it, then check `workers_ai` in `/api/health`.
 
-## 10. Iranian network constraint (design-driving)
+## 9. Iranian network constraint (design-driving)
 
-The maintainer cannot reliably reach `api.telegram.org` or `api.groq.com` from
-their local connection, and the Groq console is inaccessible.
+The maintainer cannot reliably reach `api.telegram.org` from their local
+connection.
 
 Consequences, which must be preserved:
 
 - All provider calls happen inside the deployed Worker.
-- Default development and testing require **no** access to Telegram, Groq, or
+- Default development and testing require **no** access to Telegram or
   Dropbox: tests use mocks and fixtures, and `npm run build` is offline.
-- Workers AI is the default transcription and cleanup path. Groq is opt-in and
-  must never be required for an import to succeed.
+- Workers AI is the only AI path, and it runs inside the Worker.
 - Connectivity is verified from the deployed Worker (`/api/health`), never
   inferred from a local `curl`.
 
-## 11. Retries, recovery, deletion
+## 10. Retries, recovery, deletion
 
 - Job states: `queued → running → succeeded | failed → dead`. `claimJob` takes a
   120 s lease via a guarded UPDATE; concurrent consumers cannot double-process.
 - `failJob` backs off 30 s (60 s for partial pipeline failures) and moves the job
   to `dead` at `max_attempts` (default 5).
+- Draft-level bound: a failed draft retries at most 3 draft attempts
+  (`DRAFT_MAX_ATTEMPTS`); beyond that it stays `failed` until the owner
+  acts. The ordering gate (§5 in ARCHITECTURE) never burns a job attempt.
 - Cron every 15 minutes re-enqueues up to 20 stale `queued|failed` jobs (lease
-  expired > 10 min) and retries up to 10 tracks stuck in `deleting`.
-- Manual retry: `POST /api/admin/tracks/:id/retry` resets the track to `pending`
-  and enqueues a fresh import.
-- Deletion: `DELETE /api/admin/tracks/:id` with `x-confirm-delete: <id>`. Status
+  expired > 10 min) and retries up to 10 tracks stuck in `deleting`. Dead
+  jobs are not re-enqueued by the cron.
+- Manual retry: the **Retry** button in `/queue` (failed drafts only)
+  resets the draft to `received` and enqueues a fresh import job.
+- Deletion: the **Delete** button in `/library`, confirmed inline. Status
   becomes `deleting` first (manifest drops it immediately), then cleanup removes
-  the Dropbox audio and cover objects.
+  the Dropbox audio and cover objects. A failed cleanup leaves the track in
+  `deleting` for the cron to retry.
 
 ```bash
 npx wrangler d1 execute sonora-cloud --remote \
   --command "SELECT id,type,attempts,last_error FROM jobs WHERE status='dead'"
 npx wrangler d1 execute sonora-cloud --remote \
-  --command "SELECT id,status,error FROM tracks WHERE status IN ('deleting','needs_review','failed')"
+  --command "SELECT id,status,error FROM tracks WHERE status IN ('deleting','failed')"
 npx wrangler d1 execute sonora-cloud --remote \
-  --command "SELECT category,stage,message,created_at FROM error_log ORDER BY created_at DESC LIMIT 20"
+  --command "SELECT code,category,stage,message,created_at FROM error_log ORDER BY created_at DESC LIMIT 20"
 ```
 
-## 12. Troubleshooting
+## 11. Troubleshooting
 
 | Symptom | Likely cause | Action |
 |---|---|---|
-| Webhook returns 401 | secret mismatch | re-register; compare `TELEGRAM_WEBHOOK_SECRET` |
-| Update accepted, no track | non-audio message, replay, or queue send failed | check `telegram_updates.status`, `jobs` rows |
-| Track stuck `pending` | queue undelivered | wait for cron, or Retry from admin |
-| `preview_too_short` | duration ≤ `PREVIEW_MAX_SECONDS` | expected rejection, recorded on the track |
-| `file_too_large` | > 20 MB Bot API cap | expected; not raised by Cloudflare |
-| `needs_review` + `duration_unknown` | M4A/OGG/corrupt header | set duration manually via PATCH, then Retry |
-| Lyrics `needs_review` | cleanup rejected output | inspect `raw_transcript`; regenerate manually |
-| Admin 403 `csrf_failed` | missing/mismatched `x-csrf-token` | reload the SPA so cookies refresh |
-| Admin 403 `origin_not_allowed` | origin not in `ALLOWED_ORIGINS` | add the exact origin, redeploy |
-| `dropbox_unavailable` in `error_log` | no enabled account / quota | reconnect or check quota |
-| Track stuck `deleting` | provider delete failed | admin Retry or wait for cron |
+| Webhook returns 401 | secret mismatch | re-register (§6); compare `TELEGRAM_WEBHOOK_SECRET` |
+| Update accepted, no draft | non-private update, non-owner sender, replay, or queue send failed | check `telegram_updates.status`, `jobs` rows; non-private/non-owner cases are expected to create nothing |
+| Draft stuck before `awaiting_review` | queue undelivered, or an earlier unfinished draft from the same owner is holding the ordering gate | wait for the cron / gate retry; check `/queue` and `/errors` |
+| `file_too_large` | > 20 MB Bot API cap | expected; not raised by Cloudflare; no other upload path exists |
+| Draft cannot be approved (missing duration) | duration unknown (`NULL`) | expected publish block; retry or discard — duration is not editable |
+| `dropbox_unavailable` in `error_log` / media 503 | no enabled account, quota, or disconnected account | connect/verify in `/dropbox`; check quota |
+| `ai_metadata_failed` in `error_log` | Workers AI unavailable or invalid output | import continues with deterministic values; check `workers_ai` in `/status`; verify the model id |
 | `workers_ai.ok === false` | model id invalid or unavailable | verify the model id in the catalog |
-| Import ignored as `source_unknown` | chat is not registered | register it in admin → Sources |
-| Import ignored as `source_disabled` | source is disabled in D1 | re-enable it in admin → Sources |
+| `Owner configured: no` in `/status` | `TELEGRAM_OWNER_IDS` unset, empty, or malformed | fix the secret, redeploy |
+| Dropbox Connect fails / callback 503 | `PUBLIC_WORKER_URL` still a placeholder or invalid | complete the two-step flow in §5, redeploy |
+| OAuth state expired / unknown state | link older than 10 minutes, or replayed | start again from `/dropbox` for a fresh link |
+| Callback: no refresh token returned | Dropbox app not requesting offline access | re-authorize from a fresh `/dropbox` link; check the app settings |
+| Preview link answers 404 | expired (> 1 h), tampered, wrong owner, or published/discarded draft | expected generic 404; approve/edit/discard still work from the review message — an expired link is not reissued by any command |
+| Track stuck `deleting` | provider delete failed | wait for the cron; check `/errors` |
+| Import produces no preview message | Telegram send failed (best-effort) | check `/queue`: the draft state in D1 is authoritative, not the message |
 
-## 13. Limits and plan dependencies
+## 12. Limits and plan dependencies
 
-- Telegram Bot API download cap: 20 MB (hard provider limit).
-- Admin direct-upload cap: 100 MiB (`MAX_DIRECT_UPLOAD_BYTES`), enforced
-  on `Content-Length` and again mid-stream; a Worker platform streaming
-  limit, not a Dropbox limit. Files above it are not supported by this
-  path either. Direct-upload tag extraction reads only the first 1 MiB
-  of the stored file, so MP4 duration/tags may be incomplete when the
-  `moov` atom is at the end of the file, and MP3 duration is not
-  estimated from the head — unknown durations stay `null`.
-- Groq upload cap enforced in code: 25 MB.
+- Telegram Bot API download cap: 20 MB (hard provider limit). There is no
+  other upload path.
+- Signed draft preview links: 1 hour, HMAC-bound to the draft owner.
 - No `ffmpeg`, no persistent filesystem: duration parsing covers MP3 (frame
   walk), FLAC (STREAMINFO), M4A (`mvhd`), OGG/Opus (last-page granule
   position), and WAV (data size / byte rate). Unparseable containers resolve
-  to `duration: null`, so they stay `needs_review` unless Telegram reported
+  to `duration: null`, so they block publishing unless Telegram reported
   a duration. Tag extraction covers ID3v2, FLAC Vorbis comments + pictures,
   M4A/MP4 atoms + `covr`, OGG Vorbis/Opus comments, and WAV LIST/INFO +
   embedded ID3. Cover art is accepted only as JPEG/PNG verified by magic
   bytes, at most 512 KiB and 4000 px on either side; anything else is dropped
   while the metadata is preserved.
-- Workers AI Whisper accepts bounded payloads; long tracks have no chunking
-  strategy implemented.
-- Queues: at-least-once, unordered; ordering is only durable per source.
+- Queues: at-least-once, unordered; durable ordering is only per owner, at
+  processing time (see ARCHITECTURE §5). Do not assume FIFO delivery.
 - Workers AI, Queues, and D1 bill per usage with plan limits. Verify current
   entitlement in the dashboard; nothing here assumes a free tier.
 - Storage is Dropbox-only: audio and covers live in the connected Dropbox
   accounts under `/SONORA/` (see `ARCHITECTURE.md` §2/§7). No other object
-  storage is required or enabled for this project. (History: the R2 binding
-  and bucket used before migration 0002 were removed in Phase 2.)
-- Disabling a source in admin stops new imports from that chat; it does not
-  remove tracks already imported from it.
+  storage is required or enabled for this project.
 
-## 14. Credential rotation
+## 13. Credential rotation
 
-1. `npx wrangler secret put <NAME>` with the new value.
-2. Redeploy if the value is duplicated in `vars`.
-3. `TOKEN_ENCRYPTION_KEY`: existing Dropbox ciphertext becomes unreadable.
-   Disconnect and reconnect each Dropbox account to re-encrypt, then run Check.
-4. `TELEGRAM_WEBHOOK_SECRET`: re-register the webhook after rotating, or all
-   inbound updates return 401.
-5. `ADMIN_BOOTSTRAP_TOKEN`: delete it once an admin exists. There is no password
-   reset endpoint; a forgotten password requires a manual D1 update of
-   `admins.password_hash`/`salt`/`iterations`.
+1. `npx wrangler secret put <NAME>` with the new value, then redeploy so the
+   new value is live.
+2. `TOKEN_ENCRYPTION_KEY`: existing Dropbox ciphertext becomes unreadable.
+   Disconnect and reconnect each Dropbox account to re-encrypt, then run Verify.
+3. `TELEGRAM_WEBHOOK_SECRET`: re-register the webhook after rotating (the CI
+   deploy does this), or all inbound updates return 401.
+4. `TELEGRAM_OWNER_IDS`: rotation takes effect on redeploy (the allowlist is
+   read at request time from the deployed environment).
+5. `DROPBOX_APP_KEY` / `DROPBOX_APP_SECRET`: reconnect each Dropbox account
+   after rotating the app credentials.
 6. Revoke any leaked token at the provider, then rotate here. Never commit
-   `.dev.vars` or paste secrets into issues.
+   `.dev.vars` or paste secrets into issues. There is no password or session
+   to rotate: the refactor removed all session-based access, so there is no
+   password-reset path and no bootstrap secret.
+
+## 14. What changed in the December 2026 Telegram-only refactor
+
+Removed in the December 2026 Telegram-only refactor: the web management UI
+and its session-based API, channel/group ingestion, browser upload, the
+speech-to-text and lyrics features, and the configuration variables that
+served them. Management is now Telegram-only (§6); the only AI step is
+Workers AI metadata cleanup (§8).
+
+The removal was non-destructive by design. Migrations 0001–0004 were left
+untouched, and migration 0005 only adds tables and columns. The following
+are retained unused — present in the schema, read or written by no current
+code path, and not to be described as deleted: the `sources`, `admins`,
+`sessions`, `lyrics`, and `audit_log` tables; the `drafts.lyrics` column;
+the `oauth_states.admin_id` column; and the legacy `drafts.source` value
+admitted by the CHECK for old rows. A code rollback therefore does not
+need a schema rollback, and rolling back does not lose D1 data. Do not
+drop these tables or columns in a cleanup without an explicit migration
+and a backup, and do not build new features on them.
 
 ## 15. Desktop application (Tauri 2, Linux AppImage) — scaffolding only
 
@@ -486,6 +530,53 @@ manual-only (`workflow_dispatch`), so two independent
 group. Verify after deployment: the manifest loads at
 `https://<user>.github.io/sonora/manifest.webmanifest`, the service
 worker registers with scope `/sonora/`, and the app shell loads
-offline. The service
-worker never caches audio or admin responses, so catalog/media
-behaviour is unchanged when it is active.
+offline. The service worker never caches media or API responses beyond
+the manifest fallback, so catalog/media behaviour is unchanged when it
+is active.
+
+## 17. End-to-end verification checklist (owner's step)
+
+No live deploy, Dropbox, Telegram, or playback verification was done
+from this environment for the Telegram-only refactor. The owner runs
+these steps from their own machine and records the result of each. Do
+not describe the end-to-end flow as verified until all 15 pass.
+
+1. **Verify config.** The six secrets in §4 are set and `PUBLIC_WORKER_URL`
+   is the real deployed origin; `ALLOWED_ORIGINS` lists the player origin.
+2. **Bot and webhook.** Deploy (CI, §5) registers the webhook; `GET
+   /api/health` shows `telegram.ok === true` and `webhook_url` equal to
+   `<PUBLIC_WORKER_URL>/api/telegram/webhook`.
+3. **Allowlist.** `/status` in the owner DM shows `Owner configured: yes`;
+   a message from a non-owner account gets only the generic refusal and
+   creates nothing.
+4. **Dropbox connect.** In the owner DM, `/dropbox` → **Connect Dropbox** →
+   authorize in the browser → callback answers "Dropbox connected" and
+   the owner is notified in Telegram.
+5. **Verify connection.** `/dropbox` shows the account as `Healthy` with
+   quota populated (run **Verify** if it shows `Not verified`).
+6. **Send real audio.** In the owner DM, send a real audio file under
+   20 MB. Expect a receipt reply.
+7. **Accept.** A draft is created for the message (no duplicate on
+   redelivery); the owner sees it in `/queue`.
+8. **Job processed.** The draft reaches `awaiting_review` and the owner
+   receives exactly one preview message with per-field provenance.
+9. **AI cleanup.** Provenance labels are accurate: `ai-suggested` only
+   where the AI actually changed or suggested a value; no invented year;
+   Persian text preserved. (Check `/errors` for `ai_metadata_failed` —
+   its presence means deterministic values were kept, not that the
+   import failed.)
+10. **Dropbox object.** The audio object exists at its ID-derived path
+    under `/SONORA/audio/`, and the cover (if the file had embedded
+    artwork) under `/SONORA/covers/`.
+11. **D1 references.** The track row carries the Dropbox path and account
+    id, the `track_storage` audio row is `stored`, and the draft metadata
+    matches the preview.
+12. **Approve.** Pressing **Approve** in the preview flips the track to
+    `ready` and the preview message is updated to Published.
+13. **Manifest.** `GET /api/manifest.json` contains the track (and only
+    `ready`, non-deleted tracks) with working `file`/`cover` URLs.
+14. **Website.** The player, pointed at the Worker via `SONORA_API`,
+    loads the catalog and shows the new track.
+15. **Playback and seek.** Play the track in the browser, seek to a later
+    position (Range request answers `206`), and confirm the cover art
+    displays. Only then is the flow end-to-end verified.

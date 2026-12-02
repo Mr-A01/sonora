@@ -9,18 +9,18 @@ Describes what the code in this repository actually does. Anything marked
 |---|---|---|
 | Player | Static catalog UI, playback, EQ, ID3 fallback | `index.html`, `js/`, `css/` |
 | Worker | HTTP API, Telegram intake, queue consumer, cron, media delivery | `cloud/worker/src/index.js` |
-| D1 | Authoritative catalog, jobs, storage records, admin/auth rows | `cloud/worker/migrations/*.sql` |
+| D1 | Authoritative catalog, jobs, drafts, storage records | `cloud/worker/migrations/*.sql` |
 | Queues | At-least-once async import/cleanup delivery + DLQ | `wrangler.jsonc` |
 | Dropbox | Only persistent file storage: audio and covers under `/SONORA/` | `src/services/dropbox.js`, `src/services/storage.js` |
-| Workers AI (`AI`) | Whisper transcription, Qwen text cleanup, metadata completion | `src/services/transcribe.js`, `lyrics.js`, `metadata.js` |
-| Admin SPA | Operator UI, same origin as the API | `cloud/worker/public/admin/` |
+| Workers AI (`AI`) | Metadata cleanup only (no other AI step) | `src/services/metadata.js`, `src/services/ai.js` |
+| Telegram bot | The only management interface | `src/routes/telegram.js`, `src/services/menus.js` |
 | GitHub Pages | Static player hosting | `.github/workflows/` |
 
 ```mermaid
 flowchart LR
   TG[Telegram Bot API] -->|webhook update| W[Worker]
   W --> D1[(D1)]
-  W -->|jobId, trackId| Q[[Queue: sonora-import]]
+  W -->|jobId, draftId| Q[[Queue: sonora-import]]
   Q --> WC[Queue consumer]
   WC --> TG
   WC --> DBX[(Dropbox)]
@@ -28,7 +28,7 @@ flowchart LR
   WC --> D1
   P[Static player] -->|GET /api/manifest.json| W
   P -->|GET /api/media/*| W
-  A[Admin SPA /admin] -->|/api/admin/*| W
+  O[Owner in Telegram DM] -->|menu / commands / audio| TG
 ```
 
 ## 2. Root website ↔ Worker
@@ -45,287 +45,300 @@ default). `loadManifest()` in `js/app.js`:
    `mergeManifestTrack()`, which derives stable slugs from artist/album names.
 
 `GET /api/manifest.json` selects only `status='ready' AND deleted_at IS NULL AND
-dropbox_path IS NOT NULL`, ordered by `ready_at DESC`, capped at 2000 rows.
-`file` and `cover` are URLs to the Worker media endpoints
+dropbox_path IS NOT NULL`, ordered by `ready_at DESC, id DESC`, capped at 2000
+rows. `file` and `cover` are URLs to the Worker media endpoints
 (`<PUBLIC_WORKER_URL>/api/media/<trackId>` and `.../cover`), never storage
 URLs. Requests get CORS headers only when the `Origin` is in
 `ALLOWED_ORIGINS`.
 
 Audio and covers are served by `GET|HEAD /api/media/<trackId>` (audio) and
 `/api/media/<trackId>/cover` from Dropbox, resolved through D1
-(`track_storage`), with `accept-ranges: bytes`. Only `ready`, non-deleted
-tracks stream; anything else is `404`. Range parsing supports `bytes=a-b`,
-`bytes=a-`, `bytes=-n`; unsatisfiable ranges return `416` with
-`content-range: bytes */<size>`. Successful ranges return `206`. The file is
-streamed from Dropbox without buffering and without exposing any token or
-storage URL to the browser.
+(`track_storage`, with a fallback to the denormalized track columns), with
+`accept-ranges: bytes`. Only `ready`, non-deleted tracks stream; anything else
+is `404`. A disconnected or missing storage account answers `503`. Range
+parsing supports `bytes=a-b`, `bytes=a-`, `bytes=-n`; unsatisfiable ranges
+return `416` with `content-range: bytes */<size>`. Successful ranges return
+`206`. The file is streamed from Dropbox without buffering and without
+exposing any token or storage URL to the browser. A storage lookup failure
+answers `502`.
 
-## 3. Admin hosting and authenticated API
+## 3. Public route table
 
-`wrangler.jsonc` declares `assets.directory = "./public"`, so the Worker serves
-the admin SPA at the same origin (`/admin/`), which keeps the session cookie
-first-party. This is the authoritative asset path; do not add a second copy.
+Every route is registered in `src/index.js`. There are no other HTTP routes:
+unknown paths answer `404`, and the Worker declares no assets binding.
 
-`index.js` applies `ALLOWED_ORIGINS` to every `/api/admin/*` request and adds CORS
-headers only for allowlisted origins. `routes/admin.js` then, in order:
+| Method | Path | Purpose |
+|---|---|---|
+| `POST` | `/api/telegram/webhook` | Telegram updates (secret header required). The only management entrypoint. |
+| `GET` | `/api/manifest.json` | Public catalog (published tracks only). CORS per `ALLOWED_ORIGINS`. |
+| `GET\|HEAD` | `/api/media/:id` | Published-track audio, streamed from Dropbox with Range support. |
+| `GET\|HEAD` | `/api/media/:id/cover` | Published-track cover art. |
+| `GET\|HEAD` | `/api/preview/:id` | Signed draft preview (audio), owner-only, 1-hour expiry. See §4.2. |
+| `GET\|HEAD` | `/api/preview/:id/cover` | Signed draft preview (cover). |
+| `GET` | `/api/health` | Deployed-worker diagnostics. See §11. |
+| `GET` | `/api/dropbox/callback` | Dropbox OAuth callback only. Minimal plain-text response, no UI. See §10. |
 
-1. `POST /api/admin/bootstrap` — one-time, requires `ADMIN_BOOTSTRAP_TOKEN`,
-   refuses if any admin exists.
-2. `POST /api/admin/login` — origin check, PBKDF2 verify, rate limit, session.
-3. `POST /api/admin/logout`, `GET /api/admin/me` — session operations.
-4. Everything else — `requireAdmin(db, request, { mutating })`. Mutations also
-   require a matching CSRF header/cookie pair and an allowlisted origin.
+`OPTIONS` requests are answered with `204` and the CORS headers for the
+request origin when allowlisted. The webhook and OAuth callback do not get
+CORS headers. All failures use the `{ "error": { "code", "message" } }`
+shape, except the OAuth callback, which answers plain text.
 
-Session mechanics (`src/lib/auth.js`, `src/lib/crypto.js`):
+> Removed in the December 2026 Telegram-only refactor: the web management
+> UI and its session-based API, channel/group ingestion, browser upload,
+> speech-to-text and lyrics features, and the obsolete configuration
+> variables that served them. Legacy schema rows for those features are
+> retained unused — see §6.
 
-- Password: PBKDF2-SHA256, 100 000 iterations (Workers' practical ceiling), 16-byte
-  random salt per user; per-row iteration count stored for future upgrades.
-- Session token: 32 random bytes, base64url-ish, stored as SHA-256 hex in
-  `sessions.token_hash`. Cookie `sonora_session`, `HttpOnly; Secure; SameSite=None`,
-  12 h TTL, revocable.
-- CSRF: separate random token in a readable `sonora_csrf` cookie, hashed into
-  `sessions.csrf_hash`; mutating requests must send `x-csrf-token` equal to the
-  cookie and matching the hash.
-- Login throttling: 10 `login_failed` audit rows per IP within 15 min → `429`.
-- Roles: `admins.role` ∈ `admin|viewer`; `requireAdmin` rejects non-admin roles,
-  so `viewer` accounts can authenticate but cannot pass the guard.
+## 4. Telegram intake and management
 
-Admin routes (all under `/api/admin/`): `dashboard` (track/job/draft
-counts, storage totals by Dropbox account, Dropbox summary, recent
-errors), `tracks` (list/get/patch/delete/retry; patch validation matches
-the Telegram owner-edit rules), `tracks/:id/lyrics` (PUT, manual
-override), `drafts` (list `awaiting_review`/`failed`; `POST
-approve`/`discard` reuse `publishDraft`/`discardDraft`), `sources`
-(`GET`, and `POST` to register a chat id — the only way a chat becomes
-importable; `PATCH enabled`, `POST check`), `dropbox/accounts` (+
-toggle, `POST disconnect` — disables the account and invalidates tokens
-without deleting files or storage rows — `POST verify`/`check`, `POST
-dropbox/connect`, `GET dropbox/callback`), `errors` (+ dead letters),
-`telegram/test`, `telegram/webhook` (register), `health`.
-
-The dashboard's queue view is limited to what D1 records: `jobs` counts
-by status. The Queue binding itself exposes no depth or consumer-lag
-metric to the Worker, so none is reported (and none is invented).
-
-`POST /api/admin/sources` body: `{ chat_id, title?, kind? }`. `chat_id` must be a
-numeric Telegram id. It is idempotent by `chat_id`: an existing row is re-enabled
-(without touching `last_sequence`), a new row is inserted with `enabled = 1`.
-Every call is audited as `source.register`.
-## 4. Telegram intake
-
-`POST /api/telegram/webhook` in `src/routes/telegram.js`:
+`POST /api/telegram/webhook` in `src/routes/telegram.js` is the only
+management surface:
 
 1. Compare `x-telegram-bot-api-secret-token` to `TELEGRAM_WEBHOOK_SECRET`
    (length-checked, byte comparison). Mismatch → `401`.
-2. Reject malformed JSON or a missing numeric `update_id`.
-3. `INSERT OR IGNORE INTO telegram_updates` — `update_id` is the PK, so a replay
-   returns `{ ok: true, duplicate: true }` and does no work.
-4. `extractAudio()` accepts `message` or `channel_post`, and
-   `audio | document | voice`. Documents must have an `audio/*` or
-   `application/octet-stream` MIME type.
-5. **Source allowlist, enforced from D1.** The chat must already exist in
-   `sources`. If it does not, the update is recorded as `source_unknown` and
-   acknowledged with `{ ok: true, ignored: "source_unknown" }` — no source row,
-   track, job, or queue message. If it exists with `enabled = 0`, the status is
-   `source_disabled` and the behaviour is otherwise identical. The webhook never
-   registers a chat and never calls Telegram to discover one.
-6. Rejections happen before enqueue and are recorded idempotently as a `failed`
-   track row:
-   - `file_too_large` — `file_size` > 20 MB (`MAX_IMPORT_BYTES`, matches the Bot
-     API download cap).
-   - `preview_too_short` — `duration <= PREVIEW_MAX_SECONDS` (default 30 s).
-7. `UPDATE sources SET last_sequence = last_sequence + 1 ... WHERE id = ? AND
-   enabled = 1 RETURNING` — the durable per-source order. The repeated `enabled`
-   predicate closes the race where an admin disables the source between the check
-   and this write; no row means the source was disabled → same acknowledgement.
-8. Insert `tracks` (`status='pending'`, `source_metadata` JSON with file id,
-   filename, MIME, caption, duration), create a `jobs` row, and
-   `IMPORT_QUEUE.send({ jobId, trackId })`.
+2. Reject malformed JSON or a missing numeric `update_id` → `400`.
+3. `INSERT OR IGNORE INTO telegram_updates` — `update_id` is the PK, so a
+   replay returns `{ ok: true, duplicate: true }` and does no work.
+4. Callback queries are handled first (see §4.3); everything else is
+   routed by chat type. Only `chat.type === 'private'` messages reach the
+   owner workflow. Non-private updates (groups, channels, edited messages)
+   are recorded as `ignored`, answered with `200`, and get **no** Telegram
+   reply and create nothing.
+5. For a private message, the sender must be on the owner allowlist
+   (`TELEGRAM_OWNER_IDS`, read at request time; unset/empty/malformed means
+   nobody is an owner). Non-owners get one generic refusal and nothing is
+   created; no draft or library detail ever leaks to them.
+6. A Telegram send failure never fails the webhook: replies are
+   best-effort and the update is still acknowledged.
 
-If `send` fails, the update is still acknowledged and the `queued` job row
-survives; the cron re-enqueues it. Queue payloads never contain audio.
-
-`registerWebhook(env, workerUrl)` validates the secret length (16+) and an
-`https://` URL, then calls `setWebhook` with `allowed_updates:
-["message","channel_post","callback_query"]`.
+`registerWebhook` is not a Worker route: the CI workflow registers the
+webhook with `setWebhook`, `secret_token = TELEGRAM_WEBHOOK_SECRET`, and
+`allowed_updates: ["message", "callback_query"]` (see OPERATIONS §6).
 
 ### 4.1 Owner drafts (private chats)
 
-A second intake path, disjoint from channels: audio sent to the bot in a
-private chat by an owner. Ownership is `TELEGRAM_OWNER_IDS`
-(comma-separated numeric user ids, read at request time). An unset, empty,
-or malformed value means nobody is an owner — DM ingestion and callbacks
-fail closed. Non-owners get one generic refusal and nothing is created;
-no draft or library detail ever leaks to them.
+Audio sent to the bot in a private chat by an owner becomes a draft. Voice
+messages are not drafts. `extractDmAudio()` accepts `audio`, or a `document`
+with an audio MIME type (or `application/octet-stream`) or a known audio
+extension (mp3/m4a/mp4/aac/ogg/oga/opus/flac/wav/wave).
 
-1. The update is deduped by `update_id` exactly as above, then routed by
-   `chat.type === 'private'` before any source lookup. Voice messages and
-   non-audio documents are not drafts; owners get a short help reply.
-2. `extractDmAudio()` accepts `audio` or a document with an audio MIME
-   type / known audio extension. A `drafts` row and a `tracks` row sharing
-   one UUID are created (`tracks.status='pending'`, invisible to the
-   manifest); the shared id lets the Dropbox pool (`track_storage`,
-   FK to `tracks`) and the existing deletion cleanup work unchanged.
-   `UNIQUE (telegram_chat_id, telegram_message_id)` on `drafts` prevents
-   two drafts from one message.
-3. A file larger than 20 MB is marked `failed` (`file_too_large`) and the
-   owner is told honestly that Telegram cannot deliver it and is pointed
-   at the admin direct-upload page (`/admin/`, up to 100 MB; §4.2).
-   Nothing is downloaded.
-4. Otherwise a `jobs` row (`type='import'`, `track_id=NULL`,
-   payload `{ draft_id, ext }`) is enqueued with `IMPORT_QUEUE.send({ jobId,
-   draftId })`, and the owner gets a receipt reply.
-5. `processDraft` (`src/jobs/draftImport.js`) runs the shared import core
-   — download, `analyzeAudio`, Dropbox upload — with no AI completion, so
-   provenance can only be `extracted` (embedded tags / Telegram metadata)
-   or `filename-derived`. Embedded lyrics are carried in `drafts.lyrics`;
-   transcription never runs for drafts. On reaching `awaiting_review` one
-   preview message is sent with title/artist/album/year/genre, duration,
-   file size, cover presence, and per-field provenance, plus an inline
-   keyboard (Approve / Edit metadata / Edit lyrics / Discard) and a
-   **Preview audio** URL button: a signed, 1-hour preview link
-   (`GET /api/preview/{draftId}?exp=&sig=`, HMAC-SHA256 keyed by
-   SHA-256 of `TELEGRAM_WEBHOOK_SECRET + ':preview'` over
-   `draftId:ownerId:exp`, owner taken from D1 at verification). The
-   link streams the stored draft audio with the same Range/HEAD
-   behavior as the public media route; every failure answers the same
-   generic 404. Published/discarded drafts 404 there (published tracks
-   use the public route). Administrators can also preview any
-   non-published draft with a session at
-   `GET|HEAD /api/admin/drafts/{draftId}/preview[/cover]`. Draft audio
-   is never reachable via `/api/media/*`, which still requires
-   `status='ready'`. Callback
-   data is `sonora:{draft_id}:{action}` (plus `:field` for field picks) and
-   carries no values.
-6. Callbacks are never trusted: the draft is re-fetched from D1, the
-   sender must be on the allowlist **and** be the draft's `owner_id`, and
-   the draft must be in the state the action needs. Every callback is
-   answered, including forged ones (generic reply, no change). Approve
-   requires title, artist, and a known duration, then flips the track to
-   `ready` (the only path by which a draft reaches the manifest) and
-   writes embedded lyrics if any. Discard claims the draft first, then
-   deletes the Dropbox objects via `cleanupTrack`. Editing is two-step
-   (Edit metadata → field keyboard → reply with the value); replies are
-   NFC-normalized, validated (title/artist/album 1–200 chars, year
-   1900–2100 or empty, genre 1–80, lyrics ≤ 20000, control characters
+1. A `drafts` row and a `tracks` row sharing one UUID are created
+   (`tracks.status='pending'`, invisible to the manifest); the shared id lets
+   the Dropbox pool (`track_storage`, FK to `tracks`) and the existing
+   deletion cleanup work unchanged. `UNIQUE (telegram_chat_id,
+   telegram_message_id)` on `drafts` prevents two drafts from one message,
+   and a redelivered update that races creation is answered as a duplicate.
+2. The durable per-owner sequence is assigned atomically **before** enqueue
+   (`assignOwnerSequence`, see §5), so drafts from one owner are processed
+   in arrival order.
+3. A file larger than 20 MB (`TELEGRAM_DOWNLOAD_LIMIT_BYTES`, the Bot API
+   download ceiling, enforced again on the downloaded bytes) is marked
+   `failed` (`file_too_large`) and the owner is told honestly that Telegram
+   cannot deliver it. Nothing is downloaded and nothing is enqueued.
+   There is no minimum-duration rejection: short audio is accepted.
+4. Otherwise a `jobs` row (`type='import'`, `track_id=NULL`, payload
+   `{ draft_id, ext }`) is created and `IMPORT_QUEUE.send({ jobId, draftId })`
+   is attempted. If the send fails, the job row survives and the cron
+   re-enqueues it; the owner still gets a receipt reply.
+5. `processDraft` (`src/jobs/draftImport.js`) runs: download → tags/duration
+   probe → deterministic metadata → Workers AI metadata cleanup (see §9)
+   → Dropbox upload → one preview message. The preview shows
+   title/artist/album/year/genre, duration, file size, and cover presence,
+   each metadata field with its provenance label, plus an inline keyboard
+   (Approve / Edit metadata / Discard) and, when an absolute signed URL can
+   be built, a **Preview audio** URL button. The draft moves to
+   `awaiting_review` only after the preview message is sent.
+6. Approve requires title, artist, and a known duration, then flips the
+   track to `ready` (the only path by which a draft reaches the manifest).
+   Discard claims the draft first, then deletes the Dropbox objects via
+   `cleanupTrack`; if deletion fails, the draft returns to its previous
+   state so the owner can retry. Editing is two-step (Edit metadata →
+   field keyboard → reply with the value); replies are NFC-normalized and
+   validated (title/artist/album 1–200 chars, year a 4-digit number
+   1900–2100 or empty to clear, genre 1–80 chars, control characters
    rejected), marked `user-confirmed`, and the preview is re-rendered.
    `/cancel` clears a pending edit. Nothing auto-publishes, ever.
 
-Draft state machine (`drafts.status`, guarded single-`UPDATE`
-transitions in `src/db/drafts.js`; an unexpected-state transition is a
-no-op returning the current row):
+Draft state machine (`drafts.status`, guarded single-`UPDATE` transitions
+in `src/db/drafts.js`; an unexpected-state transition is a no-op returning
+the current row):
 
 ```text
 received ──> downloading ──> processing ──> awaiting_review ──┬─> approved ──> publishing ──> published
                                                               └─> discarded
-   \______________ failed (bounded retry: at most 3 draft attempts) ____________/
+   \______________ failed (bounded retry: at most 3 draft attempts; explicit Retry only) ____________/
 ```
 
 A redelivered queue job for a draft at `awaiting_review` or beyond is a
-no-op; a `failed` draft retries only while `attempts < 3`, then stays
-`failed` and the job is acknowledged.
+no-op. A `failed` draft retries only while `attempts < 3` (plus the
+job-level bound in §5), then stays `failed` until the owner retries or
+discards it from `/queue`.
 
-### 4.2 Direct upload (admin browser upload, over the Telegram cap)
+### 4.2 Signed draft preview
 
-`POST /api/admin/uploads` (session + CSRF + origin, like every other
-admin mutation) accepts a raw binary body — never multipart — with
-`X-File-Name`, `X-Content-Type`, and optional `X-Title`/`X-Artist`
-(non-ASCII values are percent-encoded by the SPA and decoded
-server-side). `Content-Length` must be present and ≤ 100 MiB
-(`MAX_DIRECT_UPLOAD_BYTES`, a Worker platform streaming limit: files
-above it are not supported by this path either); the body is also
-aborted mid-stream if more than the cap is read, before the rest is
-consumed. Non-audio content types are rejected with 415 via the same
-`detectAudioExtension` allowlist as everywhere else.
+`GET|HEAD /api/preview/{draftId}[/cover]?exp=&sig=` streams the stored draft
+audio/cover with the same Range/HEAD behaviour as the public media route.
+The signature is HMAC-SHA256 over `draftId:ownerId:exp`, keyed by
+SHA-256 of `TELEGRAM_WEBHOOK_SECRET + ':preview'`, with the owner id taken
+from D1 at verification time — never from the client. Links live at most
+one hour (`PREVIEW_URL_TTL_SECONDS = 3600`). Every failure (missing draft,
+bad/expired/tampered signature, wrong owner, published/discarded draft,
+legacy browser-upload draft, no stored object) answers the same generic
+`404`, so a forged link leaks nothing about which drafts exist. No session
+is involved; the signature is the credential. Published tracks use the
+public media route, never this one.
 
-The body is streamed chunk-by-chunk (4 MiB chunks) into a Dropbox
-upload session (`upload_session/start`, `append_v2`, `finish` in
-`src/services/dropbox.js`): at most one chunk is in Worker memory at a
-time, chunks are appended in offset order, and exactly one finish
-commits to `/SONORA/audio/{trackId}/original.{ext}`. A session that
-fails before finish commits nothing, so no partial object exists; the
-caller records the `track_storage` row as `failed` and the draft as
-`failed`. On success the storage row is `stored`, a `drafts` row with
-`source='direct_upload'` and `owner_id='admin:<username>'` is created
-(migration 0004), and the existing draft import job is enqueued.
+### 4.3 Telegram UI: menu, commands, callbacks
 
-The draft job (`processDirectUploadDraft` in `src/jobs/draftImport.js`)
-does not download from Telegram. It reads only the first 1 MiB of the
-stored file (`Range: bytes=0-1048575`) for tag/cover extraction, and
-duration comes only from header values present in that head (FLAC
-STREAMINFO, MP4 `mvhd`, WAV header). MP3 frame-walk and OGG granule
-durations need the file tail and are never estimated from a truncated
-head; MP4 files with `moov` at the end may yield no tags or duration
-from the head, in which case metadata falls back to the filename and
-any admin-supplied title/artist (provenance `user-confirmed`), and the
-draft waits in `awaiting_review` with duration unknown — never
-invented. Direct-upload drafts are admin-owned: they are previewed
-only through the authenticated admin preview path, never through a
-Telegram signed URL, and no Telegram message is ever sent for them.
-Approval and discard reuse the same state machine as Telegram drafts.
+The persistent reply keyboard (`MAIN_MENU` in `src/services/menus.js`,
+`resize_keyboard`, `is_persistent`) has five buttons in three rows:
+
+| Button | Maps to |
+|---|---|
+| 🎵 Library | `/library` |
+| 📥 Import Queue | `/queue` |
+| ☁️ Dropbox | `/dropbox` |
+| 📊 Status | `/status` |
+| ❓ Help | `/help` |
+
+There is no Settings button: no real settings functionality exists (the
+legacy `settings` table is unused), so no decorative Settings entry is
+shown.
+
+`parseCommand` normalizes owner text: a reply-keyboard label, or a leading
+command with an optional argument. Commands always win over a pending edit
+value. The commands are:
+
+- `/start` — welcome text + menu. `/help` — help text + menu. The help text
+  states the import rule (send audio, drafts wait for review, nothing
+  publishes automatically, ~20 MB Telegram limit) and lists the commands.
+- `/library` — published tracks, 5 per page, newest first (up to 500 rows
+  fetched, then paginated in memory). Each row has a details button and a
+  Delete button. Details show title/artist/album/year/genre/duration/status
+  plus per-field edit buttons (via `sonora:` callbacks) and a delete flow
+  with an explicit Yes/No confirmation. Editing a published track stores a
+  `pending_edits` row; the owner's next text reply is the new value
+  (validated like a draft edit, year 1900–2100 or empty to clear — clearing
+  a published track's year writes `NULL` via the same update path; a draft
+  year edit with an empty value removes the field). `/cancel` clears it.
+  Deleting marks the track `deleting` (manifest drops it immediately) and
+  enqueues a `cleanup` job.
+- `/library <text>` — search mode: first 10 matches on title/artist/album,
+  newest first. Search mode is **not** paginated; say so, do not imply pages.
+- `/queue` — the owner's drafts in `received`/`downloading`/`processing`/
+  `awaiting_review`/`failed`, ordered by `owner_sequence`, 5 per page.
+  Buttons: Review (awaiting review), Retry (failed), Discard (awaiting
+  review or failed).
+- `/dropbox` — account list with display status and quota, a Connect
+  button (fresh single-use OAuth state, 10-minute expiry), and per-account
+  Verify / Disconnect buttons (Disconnect asks for confirmation first).
+- `/status` — rendered from the live health report (see §11): database
+  track count, Telegram bot/webhook state, Workers AI model + response,
+  Dropbox healthy/total accounts, job counts by status, owner-configured
+  yes/no. No secrets or ids are rendered.
+- `/errors` — last 10 `error_log` rows (code/category, stage, message
+  truncated to 120 chars) plus the dead-job count.
+- `/cancel` — clears a pending draft edit and a pending published-track
+  edit; if neither existed, answers with the help text.
+
+Callback data carries ids and actions only, never values, in two
+namespaces: `sonora:{draftId}:{action}[:field]` for draft actions
+(`approve`, `edit_meta`, `edit_field`, `discard`, `cancel_edit`,
+`edit_track`) and `sonoraq:{action}:{id}:{page}` for navigation and
+library/queue/Dropbox actions. Both are strictly parsed; anything else is
+answered generically and changes nothing. Every callback is answered —
+promptly, before any slow work — including forged or stale ones. Draft
+callbacks re-fetch the draft, re-check allowlist + draft ownership + state.
+Published-track edit/delete callbacks re-fetch the track and require
+`status='ready'` and `deleted_at IS NULL`.
 
 ## 5. Queue processing and ordering
 
 `queue(batch, env)` in `src/index.js`, for each message:
 
-1. `claimJob(db, jobId)` — a single guarded `UPDATE ... WHERE status IN
-   ('queued','failed') AND (lease_until IS NULL OR lease_until < now)` that sets
-   `status='running'`, increments `attempts`, and returns the row. No row means
-   already done/leased/dead → `ack()`.
-2. Dispatch: `import` → `processDraft` when the payload carries
-   `draft_id`, else `importTrack`; `cleanup`/`repair` → `cleanupTrack`.
-3. `result.ok === false && result.failures` → `failJob(..., 60)` then
+1. Messages without a `jobId` are acknowledged. The job row is peeked
+   **before** claiming: a missing job is acknowledged; a legacy import job
+   without a `draft_id` (the removed channel pipeline) is finished and
+   acknowledged with nothing processed.
+2. **Ordering gate.** For an import job carrying a `draft_id`,
+   `earlierUnfinishedDraft` checks for an earlier draft from the same owner
+   still in `received`/`downloading`/`processing`. If one exists, the
+   message is retried after 60 s **without** claiming or failing the job —
+   no lease is burned, no attempt is counted, no error is logged. Failed
+   drafts never block: they are terminal-or-retryable only via an explicit
+   Retry, so a failed draft cannot stall every later draft.
+3. `claimJob(db, jobId)` — a single guarded `UPDATE ... WHERE status IN
+   ('queued','failed') AND (lease_until IS NULL OR lease_until < now)` that
+   sets `status='running'`, increments `attempts`, and takes a 120 s lease.
+   No row means already done/leased/dead → `ack()`.
+4. Dispatch: `import` → `processDraft` (payload `draft_id`); `cleanup`/
+   `repair` → `cleanupTrack`.
+5. `result.ok === false && result.failures` → `failJob(..., 60)` then
    `retry({ delaySeconds: 60 })`, or `ack` when the job went `dead`.
-4. Success → `finishJob` (`succeeded`) and `ack()`.
-5. Thrown error → `failJob(..., 30)`; `retry` unless dead.
+6. Success → `finishJob` (`succeeded`) and `ack()`.
+7. Thrown error → `failJob(..., 30)`; `retry` unless dead.
 
-`failJob` moves the row to `dead` when `attempts >= max_attempts` (default 5) and
-clears `next_attempt_at`. `dead` jobs are listed in the admin Errors view and are
-retried by hand via `POST /api/admin/tracks/:id/retry`.
+`failJob` moves the row to `dead` when `attempts >= max_attempts` (default 5,
+set at enqueue) and clears `next_attempt_at`. Dead jobs are visible via
+`/errors` (dead-job count) and the `jobs` table; they are **not** re-enqueued
+by the cron and have no automatic retry — a failed draft is retried from
+`/queue`, which creates a fresh job.
 
-**Ordering is not provided by Queues.** It comes from
-`UNIQUE (source_id, source_sequence)` and the atomic counter. Different sources
-are deliberately not serialized; there is no cross-source ordering guarantee.
+**Ordering is not provided by Queues.** Cloudflare Queues are at-least-once
+and unordered; the durable guarantee is narrower: per owner, drafts are
+*processed* in `owner_sequence` order because the gate in step 2 holds a
+later draft until earlier unfinished drafts finish, and the sequence is
+allocated atomically at creation. Do not claim strict FIFO delivery. The
+gate's message-level retries are bounded by the Queue consumer's
+`max_retries: 3` and the dead-letter queue `sonora-import-dlq`; a message
+that exhausts those retries lands in the DLQ while its job row stays
+`queued`, and the cron (below) re-enqueues the still-queued job row, so
+the work is not lost — but a DLQ'd message is not itself replayed by the
+Worker.
 
 `scheduled()` runs every 15 minutes (`triggers.crons`):
 
-- re-enqueues up to 20 `queued|failed` jobs whose lease is absent or expired for
-  more than 10 minutes;
+- re-enqueues up to 20 `queued|failed` jobs whose lease is absent or expired
+  for more than 10 minutes (sends a fresh queue message per job row);
 - calls `cleanupTrack` for up to 10 tracks stuck in `deleting`.
 
 ## 6. D1 entities and state transitions
 
-`migrations/0001_init.sql`, `0002_dropbox_only.sql`, `0003_drafts.sql`, and `0004_direct_upload_drafts.sql`:
+Migrations `0001_init.sql`, `0002_dropbox_only.sql`, `0003_drafts.sql`,
+`0004_direct_upload_drafts.sql`, and `0005_telegram_only.sql`. Migrations
+0001–0004 are untouched by the refactor. Migration 0005 is additions
+only: nothing is dropped and no existing constraint is altered.
 
 | Table | Purpose / keys |
 |---|---|
-| `admins` | Admin accounts; `username` UNIQUE; PBKDF2 hash + salt + iterations; `role`, `disabled` |
-| `sessions` | `token_hash` UNIQUE, `csrf_hash`, `expires_at`, `revoked_at` |
-| `sources` | Telegram chats; `chat_id` UNIQUE; `last_sequence` ordering counter; `access_status/access_error`; `enabled` enforced by the webhook. Rows are created only by the admin registration route. |
-| `telegram_updates` | `update_id` PK — webhook dedupe; `processed_at` records handling |
-| `drafts` | Owner DM drafts and admin direct-upload drafts; id shared with the `tracks` row; `status` state machine (see §4.1); `idempotency_key` UNIQUE (`telegram:{update_id}` or `direct_upload:{id}`); `UNIQUE (telegram_chat_id, telegram_message_id)`; `source` ∈ `telegram_dm`/`direct_upload` (migration 0004); `metadata_json` (values + provenance), `lyrics`, `pending_edit`, `preview_message_id`, `attempts` |
-| `tracks` | Catalog rows; status machine; `UNIQUE (source_id, source_sequence)`, `UNIQUE (telegram_chat_id, telegram_message_id)` |
-| `track_storage` | One row per `(track_id, provider, object_key)` with `state`; PK is that triple |
-| `jobs` | Durable queue of work; `type ∈ import|transcribe|cleanup|repair`; `status ∈ queued|running|succeeded|failed|dead`; lease + attempts |
-| `lyrics` | PK `track_id`; `source`, `format`, `status`, `text`, `segments` (JSON), `raw_transcript`, `model`, `manual_override` |
-| `dropbox_accounts` | Refresh token ciphertext+IV, cached access token, health, quota, folder |
-| `oauth_states` | Single-use Dropbox OAuth state, 10 min TTL |
-| `audit_log` | Admin and login events; also the login rate-limit source |
-| `error_log` | Categorized failures for the admin Errors view |
-| `settings` | Unused |
+| `admins` | **Retained unused.** Legacy web-management accounts; no code path reads or writes this table. |
+| `sessions` | **Retained unused.** Legacy session rows; no code path reads or writes this table. |
+| `sources` | **Retained unused.** Legacy channel rows; the webhook never reads this table. `tracks.source_id`/`source_sequence` columns remain for old rows. |
+| `telegram_updates` | `update_id` PK — webhook dedupe; `processed_at` records handling; `status` records the outcome (`received`, `ignored`, `duplicate`, `queued`, …). |
+| `drafts` | Owner DM drafts; id shared with the `tracks` row; `status` state machine (see §4.1); `idempotency_key` UNIQUE; `UNIQUE (telegram_chat_id, telegram_message_id)`; `source` CHECK still admits the legacy browser-upload value for old rows, but `createDraft` rejects any source other than `telegram_dm`; `metadata_json` (values + provenance), `lyrics` column **retained unused**, `pending_edit`, `preview_message_id`, `attempts`, `owner_sequence` (0005, nullable for legacy rows). |
+| `owner_sequences` | (0005) `owner_id` PK, `last_sequence` — durable per-owner counter. |
+| `pending_edits` | (0005) Published-track edits awaiting the owner's reply value: `owner_id`, `track_id`, `field` ∈ title/artist/album/year/genre. |
+| `tracks` | Catalog rows; `UNIQUE (source_id, source_sequence)` (legacy), `UNIQUE (telegram_chat_id, telegram_message_id)`; Dropbox denormalized columns (`dropbox_account_id`, `dropbox_path`, cover equivalents); `language` column exists but the current pipeline never writes it (see §9). |
+| `track_storage` | One row per `(track_id, provider, object_key)` with `state` and `object_type` (audio/cover), account id, content type, size; PK is that triple. Provider is restricted to `'dropbox'` since migration 0002. |
+| `jobs` | Durable queue of work; `type ∈ import|transcribe|cleanup|repair` (the `transcribe` type is a legacy CHECK value; no code enqueues it); `status ∈ queued|running|succeeded|failed|dead`; lease + attempts + `max_attempts`. |
+| `lyrics` | **Retained unused.** No code path reads or writes this table. |
+| `dropbox_accounts` | Refresh token ciphertext+IV, cached access token, health, quota, folder, identity columns. |
+| `oauth_states` | Single-use Dropbox OAuth state, 10 min TTL; 0005 adds `owner_id`, `chat_id`, `purpose`, `used_at`. The legacy `admin_id` column is retained unused (the callback inserts an empty value for it). |
+| `audit_log` | **Retained unused.** No code path writes audit rows in the current pipeline. |
+| `error_log` | Categorized failures; 0005 adds `code` (machine-readable, alongside `category` kept for compatibility). `recordError` falls back to a codeless insert on databases that predate 0005. |
+| `settings` | Unused. |
 
-Track status:
+Track status (CHECK admits `pending|processing|needs_review|ready|failed|
+deleting|deleted`; the current pipeline writes `pending`, `processing`,
+`ready`, `failed`, `deleting`, `deleted` — `needs_review` is a legacy value
+no current code path writes):
 
 ```text
-pending ──import──> processing ──┬─> ready          (published)
-                                 ├─> needs_review   (incomplete; not published)
+pending ──import──> processing ──> ready          (published, via approval only)
                                  └─> failed         (rejected / fatal)
 ready ──DELETE──> deleting ──cleanup──> deleted
-failed/needs_review ──retry──> pending
+failed ──Retry (from /queue)──> received (draft) ──> processing …
 ```
-
-`processing` is set at the top of `importTrack`. Terminal `ready`/`deleted` /
-`deleting` tracks short-circuit a repeat import (`skipped`).
 
 `track_storage.state`:
 
@@ -337,165 +350,209 @@ stored -> deleted                    (during cleanup)
 
 `beginOperation` is an upsert that keeps `stored` sticky. `completeOperation`
 and `failOperation` are plain updates. There is no cross-provider transaction;
-consistency is per-row plus the publish gate.
+consistency is per-row plus the publish gate (§4.1 step 6). `allStored` in
+`src/services/storage.js` is defined but no current code path calls it; do
+not describe it as the publish gate.
 
-## 7. Import pipeline (`src/jobs/import.js`)
+## 7. Import pipeline (`src/jobs/draftImport.js`)
 
-Ordered stages, each durable so a retry only redoes unfinished work:
+Ordered stages for one draft, each durable so a retry only redoes unfinished
+work. Bytes are never persisted between stages: a redelivery re-downloads.
 
-1. **Load track.** Missing → non-retryable `ImportError`.
-2. **Download** via `telegram.getFile` + `downloadFile`. Bot API 20 MB cap is
-   enforced twice (declared size and actual byte length). Failures are written to
-   `error_log`; `file_too_large` is terminal, other failures leave `pending`.
-3. **Duration.** `source.durationSeconds` (Telegram's own metadata) → local probe
-   → `NULL`. `probeDuration` parses MP3 frames (ID3v2 offset + MPEG header walk),
-   FLAC STREAMINFO, M4A `mvhd`, OGG/Opus last-page granule position, and WAV
-   data size / byte rate. Anything unparseable returns `null` — never guessed. At or below the
-   preview threshold the track becomes `failed` with `preview_too_short`.
-4. **Metadata.** `resolveMetadata` precedence: manual → ID3 tag → Telegram
-   (title/performer) → filename. Then `completeMetadataWithAi` fills **only**
-   missing fields; years must be integers in `[1900, currentYear]`. Model output
-   that fails validation is dropped, not guessed.
-5. **Dropbox audio.** Path `/SONORA/audio/<trackId>/original.<ext>` where `ext` is one of
-   `mp3|m4a|ogg|opus|flac|wav|bin`. The content type comes from
-   `audioContentType(ext)` in `src/services/audio.js`:
-
-   | ext | Content type |
-   |---|---|
-   | mp3 | `audio/mpeg` |
-   | m4a | `audio/mp4` |
-   | ogg, opus | `audio/ogg` |
-   | flac | `audio/flac` |
-   | wav | `audio/wav` |
-   | bin | `application/octet-stream` |
-
-   `detectAudioExtension(mime, filename)` prefers the declared MIME type and only
-   falls back to the filename when the MIME type does not identify the container.
-   An unidentified container stays `bin` and is stored as opaque bytes; it is
-   never relabelled as MP3.
-6. **Dropbox cover.** Optional. Path `/SONORA/covers/<trackId>/cover.<png|webp|jpg>`
-   from ID3 APIC. A cover failure is logged and does not block audio.
-7. **Dropbox account.** `pickAccount` chooses the enabled account with
-   `health ∈ (healthy, unverified)` and enough quota (1 MB headroom), smallest
-   `quota_used` first. A missing account, or a failed audio upload, fails the
-   import closed: the track becomes `failed` and is never published with a
-   missing file.
-8. **Lyrics** — see §9.
-9. **Publish.** `canPublish = allStored(db, id, ['audio']) && title && artist &&
-   duration != null`. Status is `ready` (with `ready_at`) or `needs_review` (with
-   an `incomplete: ...` reason). The Dropbox paths and account ids are
-   written in the same update.
+1. **Load draft.** Missing → skipped, no-op. Already `awaiting_review` or
+   beyond → no-op. `failed` → resumes only while `attempts < 3`, else stays
+   `failed`.
+2. **Download** via `telegram.getFile` + `downloadFile`. The 20 MB cap is
+   enforced on the declared size and on the actual bytes. A too-large file
+   is a terminal failure (`file_too_large`, owner notified); other download
+   failures are recorded (`telegram_download_failed`) and thrown so the
+   bounded job retry applies.
+3. **Analyze.** `analyzeAudio`: `readTags` (ID3v2, FLAC, M4A/MP4, OGG
+   Vorbis/Opus, WAV), `probeDuration` (MP3 frame walk, FLAC STREAMINFO,
+   M4A `mvhd`, OGG/Opus last-page granule position, WAV data size / byte
+   rate), and `resolveMetadata` with precedence manual → tag → Telegram
+   (title/performer) → filename. Duration prefers Telegram's reported
+   duration, then the probe, else `NULL` — never guessed. Anything
+   unparseable returns `null`.
+4. **Metadata cleanup.** `cleanMetadataWithAi` — see §9.
+5. **Dropbox audio.** Path `/SONORA/audio/<trackId>/original.<ext>` where
+   `ext` is one of `mp3|m4a|ogg|opus|flac|wav` (or `bin` for an unidentified
+   container, stored as opaque bytes and never relabelled). The content
+   type comes from `audioContentType(ext)` in `src/services/audio.js`.
+   `detectAudioExtension(mime, filename)` prefers the declared MIME type
+   and only falls back to the filename when the MIME type does not identify
+   the container.
+6. **Dropbox cover.** Optional, from embedded artwork. Path
+   `/SONORA/covers/<trackId>/cover.<ext>`, where the extension follows the
+   verified artwork type. A cover failure is logged and does not block
+   audio. Cover art must be JPEG/PNG verified by magic bytes, ≤ 512 KiB
+   and ≤ 4000 px per side; anything else is dropped while metadata is kept.
+7. **Dropbox account.** `pickAccount` chooses an enabled account with
+   `health ∈ (healthy, unverified)` and enough quota (1 MB headroom),
+   smallest stored `quota_used` first; quota values are only as fresh as
+   the last `checkAccount` run. A missing account, or a failed audio
+   upload, fails the import closed: the draft/track become `failed` and
+   nothing is published with a missing file.
+8. **Preview.** The preview message is sent (see §4.1 step 5); only then
+   does the draft move to `awaiting_review`. A concurrent job that already
+   reached `awaiting_review` makes this run a no-op, so the preview is
+   sent exactly once per draft.
 
 ## 8. Deletion and recovery
 
-`DELETE /api/admin/tracks/:id` requires `x-confirm-delete` equal to the track id.
-`markDeleted` sets `status='deleting'`, `deleted_at`, guarded by
-`status != 'deleted'`, so the manifest drops the track before any provider call.
-A `cleanup` job is enqueued; if enqueue fails, cleanup runs inline.
+Deleting a published track from `/library` (confirmed inline) calls
+`markDeleted`: status becomes `deleting` with `deleted_at` set, guarded by
+`status != 'deleted'`, so the manifest drops the track before any provider
+call. A `cleanup` job is enqueued; if enqueue fails, the failure is recorded
+and the cron retry covers it.
 
 `cleanupTrack` is idempotent:
 
-- Dropbox audio: delete `/SONORA/audio/<trackId>/original.<ext>`, mark the `track_storage` row `deleted`.
-- Dropbox cover: delete `/SONORA/covers/<trackId>/cover.<ext>` (per-track paths, so no shared-artwork counting), mark the row `deleted`.
-- An object whose account is missing or disconnected is left in Dropbox and logged (`dropbox_delete_skipped`): disconnecting an account must not delete its files.
-- Any failure → status stays `deleting` with `cleanup_failed: ...`, and both the
-  cron and the admin Retry re-attempt.
+- Dropbox audio: delete `/SONORA/audio/<trackId>/original.<ext>`, mark the
+  `track_storage` row `deleted`.
+- Dropbox cover: delete `/SONORA/covers/<trackId>/cover.<ext>` (per-track
+  paths, so no shared-artwork counting), mark the row `deleted`.
+- An object whose account is missing or disconnected is left in Dropbox and
+  logged (`dropbox_delete_skipped`): disconnecting an account must not
+  delete its files.
+- Any failure → status stays `deleting` with `cleanup_failed: ...`, and the
+  cron re-attempts (up to 10 `deleting` tracks per run).
 - All succeeded → `status='deleted'`, `error=NULL`. The row is retained.
 
-## 9. Lyrics and transcription
+Discarding a draft reuses `cleanupTrack` and restores the draft's previous
+state if deletion fails (§4.1 step 6).
 
-`resolveLyrics` in `import.js`, in priority order:
+## 9. Workers AI metadata cleanup
 
-1. **Embedded SYLT** → `source='embedded'`, `format='line'`, timings from the tag.
-   Whisper is not called.
-2. **Embedded USLT** → `source='embedded'`, `format='plain'`, `segments=NULL`.
-   Explicitly not synchronized; the player must not treat it as timed.
-3. **Transcription** unless `TRANSCRIBE_ON_IMPORT` is `false` (case-insensitive,
-   whitespace-trimmed; unset/empty means enabled). Disabling it skips automatic
-   transcription only: steps 1 and 2 still run, and no AI call is made. An
-   unidentifiable container (`bin`) is also skipped, so Whisper is never sent
-   bytes we could not classify.
-4. **Neither** → no lyrics row.
+`cleanMetadataWithAi` (`src/services/metadata.js`) is the only AI step in
+the pipeline. There is no speech-to-text step and no lyrics step anywhere
+in the pipeline.
 
-Transcription providers (`src/services/transcribe.js`):
+- Input: all current deterministic values (from `resolveMetadata`) plus
+  filename/caption context, sent to the model with a JSON-only instruction
+  for the six fields title/artist/album/year/genre/language.
+- The model only cleans/normalizes values that already exist or
+  conservatively suggests missing ones. Output is validated field by
+  field (`validateAiMetadata`): string fields enforce per-field length caps
+  (title/artist/album 200, genre/language 80) and reject control
+  characters; the year must be an integer in `[1900, current year]`
+  (note: owner *edits* validate years as 1900–2100 — a different rule in a
+  different place; do not conflate them). Unverifiable output is dropped,
+  not guessed.
+- **Never invent a year:** an AI-suggested year for a missing year is
+  accepted only when the same four-digit year appears in the
+  filename/caption evidence string. Otherwise it is ignored.
+- Persian/Unicode is preserved exactly (NFC normalization, whitespace
+  collapsing, no translation).
+- Provenance: `origin` becomes `'ai'` (rendered as `ai-suggested`) exactly
+  for fields whose value the model changed or suggested; unchanged fields
+  keep their input origin. A field the model returns unchanged is not
+  labelled `ai-suggested`.
+- AI failure (no `AI` binding, provider error, invalid output) never fails
+  the import: deterministic values are kept, the result carries `skipped`
+  (`ai_unavailable` / `provider_error` / `invalid_output`), and
+  `ai_metadata_failed` is recorded in `error_log`. The import continues to
+  Dropbox upload and review.
+- Boundary (verified in code): `cleanMetadataWithAi` handles all six
+  fields, but `buildDraftMetadata` carries only the five draft fields
+  (title/artist/album/year/genre) into the preview document, and
+  `publishDraft` writes only those five plus duration to the track row.
+  The cleaned `language` value is therefore not shown in the preview, not
+  editable, and not stored on the published track. Do not document language
+  as a published field.
+- Model: `DEFAULT_METADATA_MODEL = '@cf/qwen/qwen3.8-27b'` in
+  `src/services/ai.js`; optional `METADATA_MODEL` env override (not set in
+  `wrangler.jsonc`). Verify availability in the Workers AI catalog before
+  changing the default. The health check probes this same model.
 
-- `workersAiTranscriber` — default, model `CF_WHISPER_MODEL`
-  (`@cf/openai/whisper-large-v3-turbo`), payload `{ audio: [...bytes], task:
-  'transcribe', language? }`.
-- `groqTranscriber` — only when `TRANSCRIPTION_PROVIDER === 'groq'` **and**
-  `GROQ_API_KEY` is set. Enforces a 25 MB upload cap. A Groq failure never falls
-  back silently; the lyrics row records the failure.
-- `normalizeTranscription` unifies both shapes to `{ text, segments[] }` with
-  `id: 'seg-<i>'`, drops empty/invalid segments, and throws when nothing usable
-  remains.
+## 10. Dropbox storage and OAuth
 
-Cleanup (`src/services/lyrics.js` + `ai.js`):
-
-- System prompt forbids translation, added/dropped verses, and segment splitting;
-  requests JSON `{ segments: [{ id, text }] }`.
-- `mergeCleanup` merges corrected text onto the **original** timings by id,
-  ignores unknown ids, and rejects the whole result when: the JSON is invalid,
-  no segment text survives, would erase all lyrics, or fewer than
-  `ceil(n/2)` segments came back (guards against paraphrase/truncation).
-- Rejected cleanup keeps the raw transcription and sets `status='needs_review'`.
-- Stored `segments` are always line-level (`{id,start,end,text}`); word timings
-  are dropped after text correction.
-- `raw_transcript` is preserved for `source='generated'`.
-- `saveLyrics` upsert is guarded by `WHERE lyrics.manual_override = 0`, so an
-  admin edit (`PUT /api/admin/tracks/:id/lyrics` sets `manual_override=1`) is
-  never overwritten by automation.
-
-`GET /api/tracks/:id/lyrics` only returns rows whose track is `ready` and not
-deleted.
-
-## 10. Dropbox storage
-
-- OAuth: `authorizeUrl` requests `token_access_type=offline`; state is a UUID in
-  `oauth_states` bound to the admin, 10 minutes, deleted on first use.
-  `handleDropboxCallback` exchanges the code with
-  `${PUBLIC_WORKER_URL}/api/admin/dropbox/callback` as the redirect URI.
+- OAuth is initiated only from Telegram: `/dropbox` creates a fresh state
+  row (`oauth_states`, single-use, 10-minute expiry, bound to owner + chat
+  + purpose `dropbox_connect`) and replies with a **Connect Dropbox**
+  button carrying the authorize URL. `authorizeUrl` requests
+  `token_access_type=offline` (a refresh token is required) and builds the
+  redirect URI only from the validated Worker origin (see below).
+- `handleDropboxCallback` (`GET /api/dropbox/callback`): consumes the state
+  row **before** exchanging the code (a replayed callback fails even if the
+  exchange would have succeeded), rejects missing/unknown/expired state
+  with minimal plain text, exchanges the code, requires a refresh token,
+  stores the account encrypted, and notifies the owner in Telegram on a
+  best-effort basis. The browser response never contains a token.
+- Redirect URI: `dropboxRedirectUri(env)` =
+  `${validatePublicWorkerUrl(env)}/api/dropbox/callback` — i.e.
+  `PUBLIC_WORKER_URL` + `/api/dropbox/callback`. It must be registered
+  **exactly** in the Dropbox App Console. While `PUBLIC_WORKER_URL` is
+  still a placeholder, `http:`, pathed, or otherwise invalid, the validator
+  throws and no redirect URI is ever built from it.
 - Refresh tokens are AES-GCM encrypted with a key derived from
-  `TOKEN_ENCRYPTION_KEY` (SHA-256 → AES-GCM 256, random 12-byte IV). Ciphertext
-  and IV are stored in separate columns.
-- Access tokens are cached in D1 with `access_expires_at`; refresh happens when
-  fewer than 60 s remain.
-- `pickAccount` selection is quota-aware but uses **stored** quota values, so it
-  is only as fresh as the last `checkAccount` run.
-- Disconnect sets `enabled=0`, overwrites the ciphertext with the literal
-  `revoked`, clears the access token, and marks health `revoked`.
-- Uploads use `mode: overwrite`, `autorename: false`, so a retried import writes
-  the same path and is idempotent.
+  `TOKEN_ENCRYPTION_KEY` (SHA-256 → AES-GCM 256, random 12-byte IV).
+  Ciphertext and IV are stored in separate columns. Access tokens are
+  cached in D1 with `access_expires_at`; refresh happens when fewer than
+  60 s remain. Tokens are never logged.
+- `pickAccount` selection is quota-aware but uses **stored** quota values,
+  so it is only as fresh as the last `checkAccount` run.
+- Status model (`accountDisplayStatus`): `Disconnected` (disabled),
+  `Not verified` (health `unverified` or anything else unrecognized),
+  `Healthy` (health `healthy`), `Needs reconnect` (health `error` or
+  `revoked`). Display status never exposes tokens, paths, or account ids.
+- Disconnect sets `enabled=0`, overwrites the stored ciphertext/IV with the
+  literal `revoked`, clears the access token, and marks health `revoked`.
+  It never deletes Dropbox files and never touches `track_storage` rows.
+  (It invalidates the *stored* tokens; it does not call a Dropbox revoke
+  endpoint — do not claim otherwise.)
+- Uploads use `mode: overwrite`, `autorename: false`, so a retried import
+  writes the same ID-derived path and is idempotent. Downloads stream the
+  Dropbox response body through without buffering the file in Worker
+  memory; the caller's `Range` header is forwarded unchanged.
 
 ## 11. Diagnostics
 
 `GET /api/health` (public, CORS, no auth) returns
-`{ environment: 'deployed-worker', checked_at, groq_enabled,
-transcription_provider, checks[] }`. Each check is `{ name, ok, detail|error,
-checked_at }`:
+`{ environment: 'deployed-worker', checked_at, owner_configured, ai_model,
+checks[] }`. Each check is `{ name, ok, detail|error, checked_at }`:
 
 | Check | What it proves |
 |---|---|
-| `d1` | `SELECT COUNT(*) FROM tracks` succeeds |
-| `telegram` | `getMe` + `getWebhookInfo` from the Worker (real outbound call) |
-| `workers_ai` | round-trip on `CLEANUP_MODEL` |
-| `queues` | binding present + job counts |
-| `dropbox` | live `checkAccount` per enabled account (token refresh, identity, quota) |
+| `d1` | `SELECT COUNT(*) FROM tracks` succeeds; detail is the track count |
+| `telegram` | `getMe` + `getWebhookInfo` from the Worker (real outbound call); detail carries bot username, webhook URL, pending count, last error |
+| `workers_ai` | Round-trip on the metadata model (probed with a minimal prompt); detail carries the model id and whether it responded |
+| `queues` | Binding present + job counts grouped by status |
+| `dropbox` | Live `checkAccount` per enabled account (token refresh, identity, quota); disabled accounts reported as disabled without a network call |
 
-No tokens are returned; a test asserts the bot token and Groq key never appear in
-the response. `GET /api/admin/health` returns the same report on the admin origin.
+No tokens are returned; a test asserts the bot token never appears in the
+response. `/status` in Telegram renders this same report. Structured error
+recording (`src/services/errors.js`) uses machine-readable codes with a
+retryable flag:
+
+| Code | Retryable |
+|---|---|
+| `telegram_download_failed` | yes |
+| `dropbox_auth_failed` | no |
+| `dropbox_upload_failed` | yes |
+| `ai_metadata_failed` | yes |
+| `metadata_validation_failed` | no |
+| `queue_claim_conflict` | yes |
+| `track_publish_failed` | no |
+
+Recording an error must never throw into a job/webhook path, and a failed
+Telegram notification never corrupts an import. `/errors` shows the last 10
+`error_log` rows plus the dead-job count.
 
 ## 12. API boundaries
 
-- Browser → Worker: `/api/manifest.json`, `/api/tracks/:id/lyrics`, `/api/media/*`.
+- Browser → Worker: `/api/manifest.json`, `/api/media/*`, `/api/health`,
+  `/api/preview/*` (signed links only, for draft review).
 - Telegram → Worker: `/api/telegram/webhook` (secret header).
-- Admin SPA → Worker: `/api/admin/*` (session cookie + CSRF + origin allowlist).
-- Worker → providers: Telegram Bot API, Dropbox API, Workers AI, optional Groq.
+- Browser → Dropbox OAuth: only the authorize URL handed to the owner in
+  Telegram; the callback lands on the Worker, which stores the account.
+- Worker → providers: Telegram Bot API, Dropbox API, Workers AI.
 - No provider call is ever made by the static site or from a local build.
 
-Best-effort areas (do not describe as guarantees): metadata AI completion, lyric
-cleanup quality, Dropbox availability, quota freshness, Telegram delivery order
-(only per-source sequence is durable), and duration detection for corrupt or
-truncated containers (which resolve to `null`).
+Best-effort areas (do not describe as guarantees): metadata AI cleanup
+quality, Dropbox availability, quota freshness, Telegram delivery order
+(only per-owner processing sequence is durable), and duration detection
+for corrupt or truncated containers (which resolve to `null`).
 
 ## 13. Audio Studio (player DSP, PWA, desktop)
 
@@ -600,14 +657,14 @@ to be verified manually.
 player installs under a GitHub Pages subpath, with the SONORA theme
 colours and generated PNG icons. `sw.js` caches only the app shell
 (HTML/CSS/JS/manifest/icons). It never intercepts media requests
-(Range/206 behaviour is preserved by pass-through), never caches admin
-responses, and uses network-first for `/api/manifest.json` with the
-static manifest as fallback. Offline, only the shell is usable; the
-cloud catalog and remote media are not claimed to be offline. Cache
-cleanup on activation deletes only outdated caches owned by SONORA
-(the `sonora-` prefix); unrelated caches under the same origin are
-preserved — see `tests/sw-cache.test.js`, which executes the real
-`sw.js` against a fake Cache Storage. Audio-graph behaviour (routing,
+(Range/206 behaviour is preserved by pass-through), never caches API
+responses beyond the manifest fallback, and uses network-first for
+`/api/manifest.json` with the static manifest as fallback. Offline, only
+the shell is usable; the cloud catalog and remote media are not claimed
+to be offline. Cache cleanup on activation deletes only outdated caches
+owned by SONORA (the `sonora-` prefix); unrelated caches under the same
+origin are preserved — see `tests/sw-cache.test.js`, which executes the
+real `sw.js` against a fake Cache Storage. Audio-graph behaviour (routing,
 width, dry/wet, limiter, A/B, graceful Web Audio failure) is covered
 by `tests/audio-graph.test.js` against a stubbed Web Audio
 implementation; no real AudioContext or audible playback has been

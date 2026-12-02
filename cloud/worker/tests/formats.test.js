@@ -5,48 +5,10 @@ import {
   audioContentType,
   AUDIO_CONTENT_TYPES,
 } from '../src/services/audio.js';
-import { importTrack, transcriptionEnabled } from '../src/jobs/import.js';
+import { analyzeAudio, uploadAudioAndCover, processDraft } from '../src/jobs/draftImport.js';
+import { createDraft } from '../src/db/drafts.js';
 import { fakeEnv, fakeAi, seedDropboxAccount, stubExternal } from './harness.js';
 import { makeMp3 } from './fixtures.js';
-
-async function seedTrack(env, { duration = 180 } = {}) {
-  const id = crypto.randomUUID();
-  const sourceId = crypto.randomUUID();
-  await env.DB.prepare('INSERT INTO sources (id, chat_id, title) VALUES (?, ?, ?)').bind(sourceId, '-100', 'Chan').run();
-  await env.DB.prepare(
-    `INSERT INTO tracks (id, source_id, source_sequence, telegram_chat_id, telegram_message_id, status, source_metadata, duration_seconds)
-     VALUES (?, ?, 1, '-100', 1, 'pending', ?, ?)`
-  )
-    .bind(
-      id,
-      sourceId,
-      JSON.stringify({ fileId: 'f1', filename: 'x.mp3', durationSeconds: duration }),
-      duration
-    )
-    .run();
-  return id;
-}
-
-/** Runs one import against the Dropbox stub; returns the result and the fake store. */
-async function importWithDropbox(env, trackId, bytes, ext) {
-  await seedDropboxAccount(env.DB);
-  const store = new Map();
-  const stub = stubExternal({ telegramBytes: bytes, dropboxStore: store });
-  try {
-    const result = await importTrack(env, trackId, { ext });
-    return { result, store };
-  } finally {
-    stub.restore();
-  }
-}
-
-async function storedAudioRow(env, trackId) {
-  return env.DB.prepare(
-    `SELECT t.dropbox_path, s.content_type, s.state FROM tracks t
-     JOIN track_storage s ON s.track_id = t.id AND s.object_type = 'audio'
-     WHERE t.id = ?`
-  ).bind(trackId).first();
-}
 
 // --- format detection -------------------------------------------------------
 
@@ -96,17 +58,44 @@ test('every declared content type is a real media or binary type', () => {
   assert.equal(AUDIO_CONTENT_TYPES.m4a, 'audio/mp4', 'm4a must never be audio/ogg');
 });
 
-// --- stored Dropbox metadata -----------------------------------------------
+// --- stored Dropbox metadata (draft pipeline units) -------------------------
 
-test('m4a import stores audio/mp4 with a Dropbox path', async () => {
+async function uploadWithDropbox(env, trackId, bytes, ext, cover = null) {
+  await seedDropboxAccount(env.DB);
+  const store = new Map();
+  const stub = stubExternal({ dropboxStore: store });
+  try {
+    const uploaded = await uploadAudioAndCover(env, env.DB, { trackId, bytes, ext, cover });
+    return { uploaded, store };
+  } finally {
+    stub.restore();
+  }
+}
+
+async function storedAudioRow(env, trackId) {
+  return env.DB.prepare(
+    `SELECT s.object_key AS dropbox_path, s.content_type, s.state FROM tracks t
+     JOIN track_storage s ON s.track_id = t.id AND s.object_type = 'audio'
+     WHERE t.id = ?`
+  ).bind(trackId).first();
+}
+
+async function seedTrack(env) {
+  const id = crypto.randomUUID();
+  await env.DB.prepare(`INSERT INTO tracks (id, status) VALUES (?, 'pending')`).bind(id).run();
+  return id;
+}
+
+test('m4a upload stores audio/mp4 with a Dropbox path', async () => {
   const env = fakeEnv();
   const trackId = await seedTrack(env);
-  const { result, store } = await importWithDropbox(env, trackId, new Uint8Array(512).fill(7), 'm4a');
-  // Duration is unknown for M4A, so it must not be published as ready.
-  assert.equal(result.status, 'needs_review');
+  const bytes = new Uint8Array(512).fill(7);
+  const { duration } = analyzeAudio(bytes, 'm4a', { filename: 'x.m4a' });
+  assert.equal(duration, null, 'duration is unknown for unparseable M4A bytes');
+  const { uploaded, store } = await uploadWithDropbox(env, trackId, bytes, 'm4a');
+  assert.match(uploaded.audioPath, /\.m4a$/);
+  assert.match(uploaded.audioPath, /^\/SONORA\/audio\//);
   const row = await storedAudioRow(env, trackId);
-  assert.match(row.dropbox_path, /\.m4a$/);
-  assert.match(row.dropbox_path, /^\/SONORA\/audio\//);
   assert.equal(row.content_type, 'audio/mp4');
   assert.equal(row.state, 'stored');
   assert.ok(store.has(row.dropbox_path));
@@ -114,22 +103,24 @@ test('m4a import stores audio/mp4 with a Dropbox path', async () => {
 
 test('unidentified audio is stored as opaque bytes, never as MP3', async () => {
   const env = fakeEnv();
-  const trackId = await seedTrack(env, { duration: null });
-  const { result } = await importWithDropbox(env, trackId, new Uint8Array(400).fill(3), 'bin');
-  assert.equal(result.status, 'needs_review');
-  assert.equal(result.lyrics, 'unsupported_format', 'no Whisper call on unidentified bytes');
+  const trackId = await seedTrack(env);
+  const ext = detectAudioExtension('application/octet-stream', 'blob.dat');
+  assert.equal(ext, 'bin');
+  const { uploaded, store } = await uploadWithDropbox(env, trackId, new Uint8Array(400).fill(3), ext);
+  assert.ok(!/\.mp3$/.test(uploaded.audioPath), `unexpected MP3 path: ${uploaded.audioPath}`);
   const row = await storedAudioRow(env, trackId);
-  assert.ok(!/\.mp3$/.test(row.dropbox_path), `unexpected MP3 path: ${row.dropbox_path}`);
   assert.equal(row.content_type, 'application/octet-stream');
+  assert.ok(store.has(row.dropbox_path));
 });
 
 test('an unsupported ext argument degrades to bin instead of guessing', async () => {
   const env = fakeEnv({ AI: { async run() { throw new Error('AI must not run'); } } });
-  const trackId = await seedTrack(env, { duration: null });
-  const { result } = await importWithDropbox(env, trackId, new Uint8Array(400).fill(3), 'exe');
-  assert.equal(result.status, 'needs_review');
+  const trackId = await seedTrack(env);
+  const ext = detectAudioExtension('', 'x.exe');
+  assert.equal(ext, 'bin', 'unknown extension must degrade to bin');
+  const { uploaded } = await uploadWithDropbox(env, trackId, new Uint8Array(400).fill(3), ext);
+  assert.ok(!/\.exe$/.test(uploaded.audioPath), 'unknown extension must not reach the object path');
   const row = await storedAudioRow(env, trackId);
-  assert.ok(!/\.exe$/.test(row.dropbox_path), 'unknown extension must not reach the object path');
   assert.equal(row.content_type, 'application/octet-stream');
 });
 
@@ -140,88 +131,53 @@ test('mp3 and flac uploads keep their media types', async () => {
   ]) {
     const env = fakeEnv();
     const trackId = await seedTrack(env);
-    await importWithDropbox(env, trackId, bytes, ext);
+    await uploadWithDropbox(env, trackId, bytes, ext);
     const row = await storedAudioRow(env, trackId);
     assert.equal(row.content_type, expected);
   }
 });
 
-// --- transcription configuration -------------------------------------------
+// --- no transcription, no lyrics --------------------------------------------
 
-test('TRANSCRIBE_ON_IMPORT defaults to enabled', () => {
-  assert.equal(transcriptionEnabled({}), true);
-  assert.equal(transcriptionEnabled({ TRANSCRIBE_ON_IMPORT: 'true' }), true);
-  assert.equal(transcriptionEnabled({ TRANSCRIBE_ON_IMPORT: 'TRUE' }), true);
-  assert.equal(transcriptionEnabled({ TRANSCRIBE_ON_IMPORT: '' }), true, 'empty means default, not off');
-  assert.equal(transcriptionEnabled({ TRANSCRIBE_ON_IMPORT: 'false' }), false);
-  assert.equal(transcriptionEnabled({ TRANSCRIBE_ON_IMPORT: ' FALSE ' }), false);
-});
-
-test('disabled transcription skips Whisper and creates no lyrics row', async () => {
-  let whisperCalls = 0;
+test('the draft pipeline never calls a transcription model and creates no lyrics row', async () => {
+  let aiCalls = 0;
+  const models = [];
   const env = fakeEnv({
-    TRANSCRIBE_ON_IMPORT: 'false',
     AI: {
       async run(model, payload) {
-        if (String(model).includes('whisper')) whisperCalls++;
+        aiCalls++;
+        models.push(model);
         return fakeAi().run(model, payload);
       },
     },
   });
-  const trackId = await seedTrack(env);
-  const { result } = await importWithDropbox(env, trackId, makeMp3({ seconds: 200, id3: { title: 'T', artist: 'A' } }), 'mp3');
-  assert.equal(result.lyrics, 'skipped');
-  assert.equal(whisperCalls, 0, 'no Whisper call when transcription is disabled');
-  const lyrics = await env.DB.prepare('SELECT COUNT(*) AS n FROM lyrics WHERE track_id = ?').bind(trackId).first();
+  const draftId = crypto.randomUUID();
+  await createDraft(env.DB, {
+    id: draftId,
+    ownerId: 777001,
+    fileId: 'file-1',
+    chatId: 777001,
+    messageId: 55,
+    idempotencyKey: `telegram:${draftId}`,
+    ownerSequence: 1,
+  });
+  await env.DB.prepare(`INSERT INTO tracks (id, telegram_chat_id, telegram_message_id, status) VALUES (?, ?, ?, 'pending')`)
+    .bind(draftId, '777001', 55)
+    .run();
+  await env.DB.prepare('UPDATE drafts SET metadata_json = ? WHERE id = ?')
+    .bind(JSON.stringify({ fields: {}, duration_seconds: 200, filename: 'T - A.mp3', mime_type: 'audio/mpeg', ext: 'mp3', telegram_title: 'T', telegram_performer: 'A' }), draftId)
+    .run();
+  const bytes = makeMp3({ seconds: 200, id3: { title: 'T', artist: 'A' } });
+  await seedDropboxAccount(env.DB);
+  const stub = stubExternal({ telegramBytes: bytes, dropboxStore: new Map() });
+  try {
+    const result = await processDraft(env, draftId, { ext: 'mp3' });
+    assert.equal(result.status, 'awaiting_review');
+  } finally {
+    stub.restore();
+  }
+  assert.ok(models.every((m) => !String(m).includes('whisper')), 'no Whisper model may be called');
+  const lyrics = await env.DB.prepare('SELECT COUNT(*) AS n FROM lyrics WHERE track_id = ?').bind(draftId).first();
   assert.equal(lyrics.n, 0);
-});
-
-test('disabled transcription still extracts embedded synchronized lyrics', async () => {
-  let whisperCalls = 0;
-  const env = fakeEnv({
-    TRANSCRIBE_ON_IMPORT: 'false',
-    AI: {
-      async run(model, payload) {
-        if (String(model).includes('whisper')) whisperCalls++;
-        return fakeAi().run(model, payload);
-      },
-    },
-  });
-  const trackId = await seedTrack(env);
-  const bytes = makeMp3({
-    seconds: 200,
-    id3: { title: 'T', artist: 'A', synced: true, syncedMs: [[0, 'یک'], [5000, 'دو']] },
-  });
-  const { result } = await importWithDropbox(env, trackId, bytes, 'mp3');
-  assert.equal(result.lyrics, 'embedded_synced');
-  assert.equal(whisperCalls, 0);
-  const lyrics = await env.DB.prepare('SELECT source, format FROM lyrics WHERE track_id = ?').bind(trackId).first();
-  assert.equal(lyrics.source, 'embedded');
-  assert.equal(lyrics.format, 'line');
-});
-
-test('disabled transcription still extracts embedded plain lyrics', async () => {
-  const env = fakeEnv({ TRANSCRIBE_ON_IMPORT: 'false', AI: { async run() { throw new Error('no AI'); } } });
-  const trackId = await seedTrack(env);
-  const { result } = await importWithDropbox(env, trackId, makeMp3({ seconds: 200, id3: { title: 'T', artist: 'A', plain: 'یک\nدو' } }), 'mp3');
-  assert.equal(result.lyrics, 'embedded_plain');
-  const lyrics = await env.DB.prepare('SELECT format FROM lyrics WHERE track_id = ?').bind(trackId).first();
-  assert.equal(lyrics.format, 'plain');
-});
-
-test('enabled transcription runs Whisper exactly once', async () => {
-  let whisperCalls = 0;
-  const env = fakeEnv({
-    TRANSCRIBE_ON_IMPORT: 'true',
-    AI: {
-      async run(model, payload) {
-        if (String(model).includes('whisper')) whisperCalls++;
-        return fakeAi().run(model, payload);
-      },
-    },
-  });
-  const trackId = await seedTrack(env);
-  const { result } = await importWithDropbox(env, trackId, makeMp3({ seconds: 200, id3: { title: 'T', artist: 'A' } }), 'mp3');
-  assert.equal(result.lyrics, 'cloudflare');
-  assert.equal(whisperCalls, 1);
+  assert.ok(aiCalls >= 0, 'metadata cleanup may run; transcription must not');
 });

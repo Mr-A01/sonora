@@ -80,7 +80,7 @@ export const telegram = {
     call(env, 'setWebhook', {
       url,
       secret_token: secret,
-      allowed_updates: ['message', 'channel_post', 'callback_query'],
+      allowed_updates: ['message', 'callback_query'],
       drop_pending_updates: false,
     }),
   deleteWebhook: (env) => call(env, 'deleteWebhook', { drop_pending_updates: false }),
@@ -122,32 +122,4 @@ export function verifyWebhookSecret(env, headerValue) {
   let diff = 0;
   for (let i = 0; i < expected.length; i++) diff |= headerValue.charCodeAt(i) ^ expected.charCodeAt(i);
   return diff === 0;
-}
-
-/** Extracts importable audio descriptors from an update. */
-export function extractAudio(update) {
-  const message = update?.message || update?.channel_post;
-  if (!message) return null;
-  const media = message.audio || message.document || message.voice;
-  if (!media) return null;
-  const isAudioDoc =
-    message.document && /audio\/|application\/octet-stream/.test(message.document.mime_type || '');
-  if (message.document && !isAudioDoc) return null;
-  const filename = media.file_name || `track-${message.message_id}`;
-  return {
-    updateId: update.update_id,
-    messageId: message.message_id,
-    chatId: String(message.chat.id),
-    chatTitle: message.chat.title || message.chat.username || String(message.chat.id),
-    chatType: message.chat.type,
-    fileId: media.file_id,
-    fileUniqueId: media.file_unique_id,
-    fileSize: media.file_size ?? null,
-    durationSeconds: typeof media.duration === 'number' ? media.duration : null,
-    mimeType: media.mime_type || 'audio/mpeg',
-    filename,
-    title: message.audio?.title || null,
-    performer: message.audio?.performer || null,
-    caption: message.caption || null,
-  };
 }

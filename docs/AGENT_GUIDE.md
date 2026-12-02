@@ -16,8 +16,8 @@ One product with two halves in one Git repository:
 | Audio Studio | Unified Web Audio DSP engine + pure DSP helpers | `js/eq.js`, `js/dsp.js`, `css/eq.css`, `tests/` |
 | PWA | Manifest, icons, app-shell service worker | `manifest.webmanifest`, `sw.js`, `icons/` |
 | Desktop | Tauri 2 scaffolding (unbuilt; see OPERATIONS) | `src-tauri/`, `scripts/stage-desktop.mjs` |
-| Cloud backend | Cloudflare Worker that ingests audio from Telegram, stores it, derives metadata/lyrics, and publishes a catalog. | `cloud/worker/` |
-| Admin UI | Static SPA served by the same Worker from `cloud/worker/public/admin/`. | `cloud/worker/public/admin/` |
+| Cloud backend | Cloudflare Worker that ingests audio from owner Telegram DMs, stores it in Dropbox, cleans metadata with Workers AI, and publishes a catalog. | `cloud/worker/` |
+| Telegram management | The only management interface: persistent menu, commands, draft review, Dropbox connect/verify/disconnect, status and error reports. | Telegram bot (see `cloud/worker/src/routes/telegram.js`) |
 | Technical docs | The only project documentation directory. | `docs/` |
 
 The player reads `GET /api/manifest.json` from the Worker when
@@ -31,19 +31,22 @@ catalog therefore stays empty. This behaviour is preserved, not changed.
 ### Product boundaries (do not silently expand)
 
 - The player stays framework-free and build-free. Do not add a bundler.
-- The Worker is the only place that talks to Telegram, Dropbox, Workers AI, or
-  Groq. Nothing provider-related belongs in the browser or in a build script.
+- The Worker is the only place that talks to Telegram, Dropbox, or Workers AI.
+  Nothing provider-related belongs in the browser or in a build script.
 - The Worker is independently buildable and deployable from `cloud/worker/`.
 - D1 is the source of truth for catalog state. No commit-per-track, no generated
   manifest file in Git.
+- Telegram is the only management interface. There is no web management UI,
+  no browser upload path, and no channel/group ingestion. Do not re-add one.
 
 ### Explicit non-goals
 
 - No monorepo toolchain, no workspace manager, no shared packages.
 - No `ffmpeg`; Workers cannot run it. Duration/transcoding limits are documented,
   not worked around.
-- No mandatory Groq dependency. Cloudflare Workers AI is the default and must
-  remain sufficient.
+- No mandatory external AI provider. Workers AI metadata cleanup is the only
+  AI step and must remain sufficient; the pipeline has no speech-to-text step
+  and no lyrics step.
 
 ## 2. Directory map
 
@@ -55,28 +58,35 @@ catalog therefore stays empty. This behaviour is preserved, not changed.
 │                           eq.js (Audio Studio engine), dsp.js (pure DSP),
 │                           id3.js (browser ID3 reader)
 ├── manifest.webmanifest    PWA manifest (relative scope/start_url)
-├── sw.js                   app-shell service worker (never caches media/admin)
+├── sw.js                   app-shell service worker (never caches media or
+│                           API responses beyond the manifest fallback)
 ├── icons/                  PWA/desktop icons (generated PNGs)
-├── tests/                  frontend node:test suites (DSP + wiring)
+├── tests/                  frontend node:test suites (DSP + wiring + manifest
+│                           contract + service worker)
 ├── src-tauri/              Tauri 2 scaffolding (desktop shell, unbuilt)
 ├── scripts/stage-desktop.mjs  copies only player files into desktop/dist
 ├── audio/manifest.json     static fallback catalog (starts empty)
 ├── cloud/worker/
 │   ├── src/index.js        fetch / queue / scheduled entrypoints
-│   ├── src/routes/         public.js, admin.js, telegram.js, media.js, health.js
-│   ├── src/services/       telegram, dropbox, storage, audio, tags, transcribe,
-│   │                       lyrics, metadata, ai
-│   ├── src/jobs/           import.js (pipeline), cleanup.js (deletion)
-│   ├── src/db/jobs.js      durable job store (claim/finish/fail)
-│   ├── src/lib/            http.js, auth.js, crypto.js, ids.js
-│   ├── migrations/         0001_init.sql + 0002_dropbox_only.sql + 0003_drafts.sql + 0004_direct_upload_drafts.sql (D1 schema)
+│   ├── src/routes/         public.js, telegram.js, media.js, health.js,
+│   │                       preview.js, dropbox.js
+│   ├── src/services/       telegram, dropbox, storage, audio, tags,
+│   │                       metadata, ai, drafts, menus, preview, errors,
+│   │                       owner
+│   ├── src/jobs/           draftImport.js (draft pipeline + publish/discard),
+│   │                       ordering.js (per-owner sequencing),
+│   │                       cleanup.js (deletion)
+│   ├── src/db/             jobs.js (durable job store), drafts.js
+│   ├── src/lib/            http.js, crypto.js, ids.js, origin.js
+│   ├── migrations/         0001_init.sql + 0002_dropbox_only.sql +
+│   │                       0003_drafts.sql + 0004_direct_upload_drafts.sql
+│   │                       (legacy, retained) + 0005_telegram_only.sql
 │   ├── tests/              node:test suites + harness.js (D1 shim) + fixtures.js
-│   ├── public/admin/       admin SPA (index.html, admin.js) — served by Worker
 │   ├── .dev.vars.example   local secret/variable template (placeholders only)
 │   ├── package.json        wrangler scripts
-│   └── wrangler.jsonc      bindings, assets, cron, vars
+│   └── wrangler.jsonc      bindings, queue + DLQ, cron, vars (no assets binding)
 ├── docs/                   this file + ARCHITECTURE + DEVELOPMENT + OPERATIONS
-├── .github/workflows/      GitHub Pages deployment
+├── .github/workflows/      GitHub Pages deployment + Cloudflare production deploy
 ├── AGENTS.md               pointer to this file
 ├── README.md               English overview
 ├── README-fa.md            Persian overview
@@ -94,66 +104,91 @@ catalog therefore stays empty. This behaviour is preserved, not changed.
 | Browser ID3 tags or cover art | `js/id3.js` (mirrors `cloud/worker/src/services/tags.js` semantics) |
 | API surface | `cloud/worker/src/index.js` — every route is registered there |
 | Public catalog payload | `src/routes/public.js` (`toManifestTrack`, `getManifest`) |
-| Import pipeline | `src/jobs/import.js` (7 ordered stages) |
+| Draft import pipeline | `src/jobs/draftImport.js` (`processDraft`, `publishDraft`, `discardDraft`) |
+| Per-owner ordering | `src/jobs/ordering.js`, `src/db/drafts.js` |
 | Deletion/cleanup | `src/jobs/cleanup.js` + `markDeleted` |
-| Telegram intake | `src/routes/telegram.js`, `src/services/telegram.js` |
-| Lyrics/transcription | `src/services/transcribe.js`, `lyrics.js`, `src/jobs/import.js` |
-| Metadata rules | `src/services/metadata.js`, `src/services/tags.js` |
-| Auth / sessions / CSRF | `src/lib/auth.js`, `src/lib/crypto.js`, `src/lib/http.js` |
-| Admin API | `src/routes/admin.js` |
-| Admin UI | `cloud/worker/public/admin/admin.js` |
+| Telegram intake, menu, commands | `src/routes/telegram.js`, `src/services/telegram.js`, `src/services/menus.js` |
+| Draft preview text, callbacks, edits | `src/services/drafts.js` |
+| Metadata rules, AI cleanup | `src/services/metadata.js`, `src/services/tags.js`, `src/services/ai.js` |
+| Signed draft preview | `src/services/preview.js`, `src/routes/preview.js` |
+| Error codes | `src/services/errors.js` |
+| Owner allowlist | `src/services/owner.js` |
 | Storage consistency | `src/services/storage.js`, table `track_storage` |
-| Dropbox accounts | `src/services/dropbox.js`, table `dropbox_accounts` |
+| Dropbox accounts, OAuth | `src/services/dropbox.js`, `src/routes/dropbox.js`, table `dropbox_accounts` |
 | Diagnostics | `src/routes/health.js` |
 | Schema | `cloud/worker/migrations/*.sql` |
 | Deploy/config | `cloud/worker/wrangler.jsonc`, `OPERATIONS.md` |
 
 ## 4. Invariants that must not be broken
 
-1. **Catalog visibility is one SQL predicate.** A track leaves
-   `/api/manifest.json` the moment its status is not `ready` or `deleted_at` is
-   set. Deletion flips status to `deleting` *before* storage cleanup.
-2. **Queue messages carry identifiers only** (`{ jobId, trackId }`). Audio never
-   travels through Queues.
-3. **Ordering lives in D1**, not in Queue order: `sources.last_sequence` is
-   incremented atomically per chat; `tracks(source_id, source_sequence)` is unique.
+1. **Catalog visibility is one SQL predicate.** `GET /api/manifest.json` returns
+   only tracks with `status='ready' AND deleted_at IS NULL AND dropbox_path IS
+   NOT NULL`. Deletion flips status to `deleting` *before* storage cleanup, so
+   the manifest drops the track immediately.
+2. **Queue messages carry identifiers only** (`{ jobId, trackId }` / `{ jobId,
+   draftId }`). Audio never travels through Queues.
+3. **Ordering lives in D1**, not in Queue order: `owner_sequences.last_sequence`
+   is incremented atomically per owner at draft creation and stored as
+   `drafts.owner_sequence`. The queue consumer peeks before claiming and
+   retries after 60 s without claiming or failing when an earlier unfinished
+   draft (`received`/`downloading`/`processing`) from the same owner exists.
+   Failed drafts do **not** block later drafts; they are retried only by an
+   explicit Retry from `/queue`.
 4. **Idempotency keys are durable.** `telegram_updates.update_id` (PK),
-   `tracks(telegram_chat_id, telegram_message_id)` (UNIQUE),
-   `track_storage(track_id, provider, object_key)` (PK) and job leases make
-   at-least-once delivery safe. Do not weaken these constraints.
-5. **Publish only when required storage is `stored`** (`allStored(db, id, ['audio'])`)
-   and title, artist, and a non-null duration exist.
-6. **Unknown duration is `NULL`, never `0`.** Such tracks stay `needs_review`.
-7. **Sources are allowlist-only.** A Telegram chat can import music only after an
-   administrator registers it (`POST /api/admin/sources`). Unknown chats are
-   acknowledged with `200 { ignored: 'source_unknown' }` and produce no source
-   row, track, job, or queue message. Disabled sources behave the same way with
-   `ignored: 'source_disabled'`. Both checks read D1, and the sequencing UPDATE
-   repeats `AND enabled = 1`, so a concurrent disable cannot start an import.
-   The webhook never enrolls a chat on its own and makes no Telegram API call for
-   source discovery.
-8. **Drafts never auto-publish.** An owner DM creates a `drafts` row that
-   waits in `awaiting_review` until the owner presses Approve; only then
-   does the track become `ready`. The owner allowlist is
-   `TELEGRAM_OWNER_IDS` and fails closed when unset or malformed.
-   Callback data is never trusted: re-fetch the draft, re-check
-   ownership and state. Provenance labels are facts: `ai-suggested`
-   appears only when an AI suggestion actually exists.
-9. **Lyrics timing is immutable.** Cleanup models return text per segment id;
-   timings are merged back from the original transcription. Plain lyrics are
-   never presented as synchronized.
-10. **`manual_override = 1` blocks automated lyric writes** (enforced by the
-   `ON CONFLICT ... WHERE lyrics.manual_override = 0` clause).
-11. **Model IDs are configuration** (`CF_WHISPER_MODEL`, `CLEANUP_MODEL`,
-    `METADATA_MODEL`), not code constants. Defaults live in `src/services/ai.js`.
+   `drafts.idempotency_key` UNIQUE (`telegram:{update_id}`),
+   `drafts(telegram_chat_id, telegram_message_id)` UNIQUE,
+   `track_storage(track_id, provider, object_key)` (PK), guarded draft
+   transitions, and job leases make at-least-once delivery safe. Do not weaken
+   these constraints.
+5. **Publish only after explicit approval.** A draft reaches `ready` only via
+   `publishDraft` from `awaiting_review`, and only when title, artist, and a
+   known (integer) duration exist and the track has a Dropbox path. The
+   request body is never a source of publish data.
+6. **Unknown duration is `NULL`, never `0`.** There is no minimum-duration
+   rejection: short audio is accepted. An unknown duration blocks publishing
+   (see invariant 5) and the owner cannot edit duration — it is not a draft
+   field — so such a draft can only be retried or discarded.
+7. **Owner allowlist, fail closed.** Management is owner DMs only:
+   `TELEGRAM_OWNER_IDS` (comma-separated numeric user ids, read at request
+   time) must be set and valid or nobody is an owner. Non-private updates
+   (groups, channels) are recorded as ignored, answered with 200, and get no
+   reply. Non-owners get only a generic refusal; no draft or library detail
+   ever leaks to them.
+8. **Drafts never auto-publish.** Callback data carries ids and actions only,
+   never values, and is always re-validated: the draft is re-fetched from D1,
+   the sender must be on the allowlist and be the draft's owner, and the
+   current state must allow the action. Every callback is answered.
+   Provenance labels are facts: `ai-suggested` appears only when the AI
+   cleanup actually changed or suggested a value.
+9. **AI cleanup is conservative.** `cleanMetadataWithAi` cleans all six
+   metadata fields (title, artist, album, year, genre, language), validates
+   each field independently, preserves Persian/Unicode, and never invents a
+   year: an AI-suggested year for a missing year is accepted only when the
+   same year appears in the filename/caption evidence. AI failure never fails
+   an import: deterministic values are kept and `ai_metadata_failed` is
+   recorded. Note the boundary: the draft document and the published track
+   row carry only title/artist/album/year/genre — the cleaned `language`
+   value is not carried into them.
+10. **No speech-to-text, no lyrics step.** Embedded lyrics are not extracted,
+    stored, or served, and no lyrics endpoint exists. The `lyrics` table and
+    the `drafts.lyrics` column are retained unused by migration 0005; do not
+    describe them as deleted and do not build on them.
+11. **Model IDs are configuration**, not code constants: `METADATA_MODEL` env
+    override, default `DEFAULT_METADATA_MODEL` in `src/services/ai.js`. Verify
+    availability in the Workers AI catalog before changing the default.
 12. **Audio content types come from one place**: `detectAudioExtension()` +
     `audioContentType()` in `src/services/audio.js`. Never hard-code a content
     type at an upload site.
 13. **Secrets never enter responses, logs, or the repo.** Health output is
     secret-free by design and asserted by a test.
-13. **Admin auth is server-side**: HttpOnly session cookie, hashed tokens in D1,
-    CSRF double-submit bound to the session row, origin allowlist.
-14. **Object keys are derived from track IDs**, never from editable titles.
+14. **Object keys are derived from track IDs**, never from editable titles:
+    `/SONORA/audio/{id}/original.{ext}` and `/SONORA/covers/{id}/cover.{ext}`.
+    Uploads use `overwrite` mode, so a retried import writes the same path
+    and is idempotent.
+15. **Disconnect never deletes files.** Disconnecting a Dropbox account
+    disables it and invalidates its stored tokens; stored files and
+    `track_storage` rows are untouched, and media serving returns 503 for a
+    disconnected account while its objects remain.
 
 ## 5. Key data contracts
 
@@ -181,11 +216,17 @@ catalog therefore stays empty. This behaviour is preserved, not changed.
 
 The player consumes exactly these keys in `mergeManifestTrack` (`js/app.js`).
 Adding fields is safe; renaming or removing `id`/`file`/`title`/`artist` is not.
+At most 2000 tracks, ordered by `ready_at DESC, id DESC`.
 
-`GET /api/tracks/:id/lyrics` returns
-`{ track_id, source, format, status, text, segments }` where `source` ∈
-`embedded|generated|manual|none` and `format` ∈ `plain|line|word`. Only for
-`ready`, non-deleted tracks; `404` otherwise.
+Signed draft preview: `GET /api/preview/{draftId}[/cover]?exp=&sig=`, HMAC over
+`draftId:ownerId:exp` with a key derived from `TELEGRAM_WEBHOOK_SECRET`,
+expiring after at most one hour. Every failure answers the same generic 404.
+Published/discarded drafts and legacy browser-upload drafts never serve here.
+
+`GET /api/health` (public, CORS, no auth) returns
+`{ environment: 'deployed-worker', checked_at, owner_configured, ai_model,
+checks[] }`, where each check is `{ name, ok, detail|error, checked_at }` with
+`name` ∈ `d1 | telegram | workers_ai | dropbox | queues`.
 
 Error shape for every failure: `{ "error": { "code": "...", "message": "..." } }`.
 
@@ -194,12 +235,16 @@ Error shape for every failure: `{ "error": { "code": "...", "message": "..." } }
 ```bash
 cd cloud/worker
 npm install
-npm test                     # node:test, no network, D1 via node:sqlite
+npm test                     # node --test tests/*.test.js, no network, D1 via node:sqlite
 npm run build                # wrangler deploy --dry-run --outdir=.wrangler/dry-run
 ```
 
+```bash
+node --test tests/*.test.js  # frontend suites, from the repository root
+```
+
 Requires Node with `node:sqlite` (22.5+; developed on 26.x). Tests are local and
-mocked: passing them does **not** prove Telegram, Dropbox, Workers AI, or Groq
+mocked: passing them does **not** prove Telegram, Dropbox, or Workers AI
 connectivity. See `DEVELOPMENT.md` for details and `OPERATIONS.md` for real
 verification.
 
@@ -210,18 +255,19 @@ verification.
 - Dropping or reordering tracks in Git is fine; **do not** delete
   `audio/manifest.json` entries or stored media/D1 data as part of a refactor.
 - Deletion is idempotent and asynchronous; a row in `status='deleting'` is not
-  deleted. Cleanup retries come from the cron and the admin Retry action.
-- Any schema change needs a new numbered migration; never edit
-  `0001_init.sql` in place on a deployed database.
+  deleted. Cleanup retries come from the cron and from re-running cleanup for
+  `deleting` tracks; there is no web retry action.
+- Any schema change needs a new numbered migration; never edit an applied
+  migration in place on a deployed database.
 
 ## 8. Known limitations (verified in code)
 
-- `sources.enabled` is enforced by the webhook, and registration is explicit:
-  unknown chats answer `{ ok: true, ignored: "source_unknown" }` and store
-  nothing. There is no auto-discovery, so an operator must know the chat id.
+- The owner allowlist is configured by secret; there is no discovery, so an
+  operator must know the owner's numeric Telegram user id. A group or channel
+  can never import: non-private updates are ignored.
 - `settings` table exists and is unused.
-- `retryCleanup`, `telegram.getChatMember`, and `telegram.deleteWebhook` are
-  exported but not called by any route.
+- `retryCleanup` is exported but not called by any route or by the cron (the
+  cron calls `cleanupTrack` directly for `deleting` tracks).
 - `js/data.js` ships with empty `ARTISTS`/`ALBUMS`/`PLAYLISTS`/`CHARTS`
   arrays: pages that reference ids such as `ms` render placeholder
   ("No album" / "Unknown artist") content until real catalog data arrives
@@ -234,21 +280,21 @@ verification.
   was available, so console/visual playback verification is still open.
 - Duration probing covers MP3, FLAC, M4A, OGG/Opus, and WAV (frame walk,
   STREAMINFO, `mvhd`, last-page granule position, and data size / byte rate).
-  Unparseable containers resolve to `duration: null` and therefore
-  `needs_review` unless Telegram reported a duration. Tag extraction covers
+  Unparseable containers resolve to `duration: null` and therefore block
+  publishing unless Telegram reported a duration. Tag extraction covers
   ID3v2, FLAC, M4A/MP4, OGG Vorbis/Opus, and WAV; cover art must be
   JPEG/PNG verified by magic bytes, ≤ 512 KiB and ≤ 4000 px per side.
-- `TRANSCRIBE_ON_IMPORT` is opt-out (`false` disables automatic transcription).
-  Embedded SYLT/USLT lyrics are still extracted when it is `false`. Unidentified
-  containers (`bin`) are never sent to Whisper.
 - Telegram Bot API downloads are capped at 20 MB; files over the cap are
-  refused and owners are pointed at the admin direct-upload page
-  (`/admin/`, up to 100 MiB, streamed via Dropbox upload sessions).
+  refused honestly and never downloaded. There is no other upload path of
+  any kind.
 - Dropbox quota data is only refreshed when an account health check runs, so
   `pickAccount` can select an account whose stored quota is stale.
 - Health `dropbox` check verifies each enabled account live via
   `checkAccount` (refreshing quota and identity); disabled accounts are
   reported as disabled without a network call.
+- No live deploy, Dropbox, Telegram, or playback verification was done from
+  this environment for the Telegram-only refactor; end-to-end verification
+  remains the owner's step (see OPERATIONS §17).
 
 ## 9. Documentation duties
 

@@ -1,13 +1,40 @@
 /**
- * Metadata resolution. Deterministic sources first; the model only fills gaps.
- * The model can never overwrite tag-derived values and can never invent a year.
+ * Metadata resolution and Workers AI cleanup.
+ *
+ * Deterministic sources first (tags, Telegram, filename). The model
+ * only cleans/normalizes values that already exist or conservatively
+ * suggests missing ones — it never invents a release year: an AI year
+ * is accepted only when the same four-digit year appears in the
+ * filename/caption context supplied by the caller (evidence), never
+ * from the model alone. AI failure never fails an import.
  */
 import { DEFAULT_METADATA_MODEL } from './ai.js';
 
 export const META_FIELDS = ['title', 'artist', 'album', 'year', 'genre', 'language'];
 
+const MAX_LENGTHS = { title: 200, artist: 200, album: 200, genre: 80, language: 80 };
+const CONTROL_CHARS = /[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F]/;
+
+export function cleanMetadataValue(field, value) {
+  if (typeof value !== 'string') return null;
+  if (CONTROL_CHARS.test(value)) return null;
+  const t = value.normalize('NFC').replace(/\s+/g, ' ').trim();
+  if (!t) return null;
+  const max = MAX_LENGTHS[field] || 200;
+  return [...t].length > max ? null : t;
+}
+
+export function validateYear(value) {
+  const n = typeof value === 'number' ? value : Number(value);
+  if (!Number.isInteger(n)) return null;
+  const current = new Date().getUTCFullYear();
+  if (n < 1900 || n > current) return null;
+  return n;
+}
+
 function clean(value, max = 300) {
   if (typeof value !== 'string') return null;
+  if (CONTROL_CHARS.test(value)) return null;
   const t = value.normalize('NFC').replace(/\s+/g, ' ').trim();
   return t ? t.slice(0, max) : null;
 }
@@ -24,14 +51,15 @@ export function resolveMetadata({ tags = {}, telegram = {}, filename = {}, exist
     ];
     for (const [source, value] of candidates) {
       if (field === 'year') {
-        if (Number.isInteger(value) && value >= 1900 && value <= new Date().getUTCFullYear()) {
-          out.year = value;
+        const year = validateYear(value);
+        if (year != null) {
+          out.year = year;
           origin.year = source;
           break;
         }
         continue;
       }
-      const normalized = clean(value);
+      const normalized = clean(value, MAX_LENGTHS[field] || 200);
       if (normalized) {
         out[field] = normalized;
         origin[field] = source;
@@ -46,66 +74,100 @@ export function missingFields(values) {
   return META_FIELDS.filter((f) => values[f] == null);
 }
 
-/** Validates model output. Anything unverifiable is dropped, not guessed. */
+/**
+ * Validates model output field-by-field. Anything unverifiable is
+ * dropped, not guessed. String fields enforce the per-field length
+ * caps and reject control characters; the year enforces its range.
+ */
 export function validateAiMetadata(raw, { allowedFields }) {
   const parsed = typeof raw === 'string' ? safeParse(raw) : raw;
   if (!parsed || typeof parsed !== 'object') return {};
   const result = {};
   for (const field of allowedFields) {
     const value = parsed[field];
+    if (value == null) continue;
     if (field === 'year') {
-      const n = Number(value);
-      if (Number.isInteger(n) && n >= 1900 && n <= new Date().getUTCFullYear()) result.year = n;
+      const year = validateYear(value);
+      if (year != null) result.year = year;
       continue;
     }
-    const normalized = clean(value);
+    const normalized = cleanMetadataValue(field, value);
     if (normalized) result[field] = normalized;
   }
   return result;
 }
 
-function safeParse(text) {
-  const start = text.indexOf('{');
-  const end = text.lastIndexOf('}');
+export function safeParse(text) {
+  if (typeof text !== 'string') return null;
+  const fenced = text.match(/```(?:json)?\s*([\s\S]*?)```/i);
+  const candidate = (fenced ? fenced[1] : text).trim();
+  const start = candidate.indexOf('{');
+  const end = candidate.lastIndexOf('}');
   if (start < 0 || end <= start) return null;
   try {
-    return JSON.parse(text.slice(start, end + 1));
+    return JSON.parse(candidate.slice(start, end + 1));
   } catch {
     return null;
   }
 }
 
-export async function completeMetadataWithAi(env, values, context = {}) {
-  const missing = missingFields(values);
-  if (!missing.length) return { values, completed: [] };
-  if (!env.AI) return { values, completed: [], skipped: 'ai_unavailable' };
+/**
+ * Sends ALL current values plus filename/caption context to the model
+ * and asks it to clean/normalize every field and conservatively
+ * suggest missing ones. Persian/Unicode is preserved. Returns
+ * { values, origin } where origin is 'ai' exactly for fields the model
+ * changed or suggested, and the input origin otherwise; on AI failure
+ * or invalid output returns { values, origin, skipped } with the
+ * original values preserved.
+ */
+export async function cleanMetadataWithAi(env, values, context = {}) {
+  const input = { ...(values || {}) };
+  const inputOrigin = { ...(context.origin || {}) };
+  if (!env?.AI) return { values: input, origin: inputOrigin, skipped: 'ai_unavailable' };
 
   const model = env.METADATA_MODEL || DEFAULT_METADATA_MODEL;
   const prompt = [
-    'Fill ONLY the missing music metadata fields. Reply with JSON: {"title"?:string,"artist"?:string,"album"?:string,"year"?:number,"genre"?:string,"language"?:string}.',
-    'Never invent a release year. Omit a field when you are not confident. Preserve Persian script.',
-    `Missing: ${missing.join(', ')}`,
-    `Known: ${JSON.stringify(values)}`,
-    `Telegram context: ${JSON.stringify({ ...context, audio: undefined })}`,
+    'Clean and normalize the music metadata below. Reply with JSON only: {"title"?:string,"artist"?:string,"album"?:string,"year"?:number,"genre"?:string,"language"?:string}.',
+    'Rules: preserve Persian script and Unicode exactly; normalize whitespace and punctuation; do not translate; do not invent a release year — omit year unless it is clearly evidenced by the filename or caption context; omit any field you are not confident about.',
+    `Current values: ${JSON.stringify(input)}`,
+    `Filename: ${context.filename || ''}`,
+    `Caption: ${context.caption || ''}`,
   ].join('\n');
 
   let response;
   try {
     response = await env.AI.run(model, {
       messages: [
-        { role: 'system', content: 'You complete incomplete music metadata. Output JSON only.' },
+        { role: 'system', content: 'You clean music metadata. Output JSON only.' },
         { role: 'user', content: prompt },
       ],
       temperature: 0.1,
       max_tokens: 512,
     });
   } catch {
-    return { values, completed: [], skipped: 'provider_error' };
+    return { values: input, origin: inputOrigin, skipped: 'provider_error' };
   }
 
   const content = response?.choices?.[0]?.message?.content ?? response?.response ?? '';
-  const validated = validateAiMetadata(content, { allowedFields: missing });
-  const merged = { ...values };
-  for (const [k, v] of Object.entries(validated)) if (merged[k] == null) merged[k] = v;
-  return { values: merged, completed: Object.keys(validated) };
+  const validated = validateAiMetadata(content, { allowedFields: META_FIELDS });
+  if (!Object.keys(validated).length && content) {
+    const parsed = safeParse(content);
+    if (parsed === null) return { values: input, origin: inputOrigin, skipped: 'invalid_output' };
+  }
+
+  const evidence = `${context.filename || ''} ${context.caption || ''}`;
+  const merged = { ...input };
+  const origin = { ...inputOrigin };
+  for (const [field, value] of Object.entries(validated)) {
+    if (field === 'year' && input.year == null) {
+      // Never invent a year: accept an AI year only when the same year
+      // is evidenced in the filename/caption context.
+      if (!new RegExp(`\\b${value}\\b`).test(evidence)) continue;
+    }
+    if (merged[field] !== value) {
+      merged[field] = value;
+      origin[field] = 'ai';
+    }
+  }
+  return { values: merged, origin };
 }

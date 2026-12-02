@@ -12,7 +12,8 @@ import {
   MAX_COVER_DIMENSION,
 } from '../src/services/tags.js';
 import { probeDuration } from '../src/services/audio.js';
-import { importTrack } from '../src/jobs/import.js';
+import { processDraft, publishDraft } from '../src/jobs/draftImport.js';
+import { createDraft } from '../src/db/drafts.js';
 import { fakeEnv, seedDropboxAccount, stubExternal } from './harness.js';
 import { makeJpeg, makePng, concat } from './fixtures.js';
 import {
@@ -374,21 +375,32 @@ test('probeDuration reports M4A, OGG/Opus, and WAV durations from real headers',
 
 // --- pipeline wiring ----------------------------------------------------------
 
-test('FLAC import publishes a ready track from STREAMINFO and Vorbis tags', async () => {
-  const env = fakeEnv({ TRANSCRIBE_ON_IMPORT: 'false' });
+test('FLAC draft publishes a ready track from STREAMINFO and Vorbis tags', async () => {
+  const env = fakeEnv();
   const trackId = crypto.randomUUID();
-  const sourceId = crypto.randomUUID();
-  await env.DB.prepare('INSERT INTO sources (id, chat_id, title) VALUES (?, ?, ?)').bind(sourceId, '-100', 'Chan').run();
+  await createDraft(env.DB, {
+    id: trackId,
+    ownerId: 777001,
+    fileId: 'file-1',
+    chatId: 777001,
+    messageId: 77,
+    idempotencyKey: `telegram:${trackId}`,
+    ownerSequence: 1,
+  });
   await env.DB.prepare(
-    `INSERT INTO tracks (id, source_id, source_sequence, telegram_chat_id, telegram_message_id, status, source_metadata, duration_seconds)
-     VALUES (?, ?, 1, '-100', 1, 'pending', ?, ?)`
+    `INSERT INTO tracks (id, telegram_chat_id, telegram_message_id, status, source_metadata, duration_seconds)
+     VALUES (?, ?, ?, 'pending', ?, ?)`
   )
     .bind(
       trackId,
-      sourceId,
+      '777001',
+      77,
       JSON.stringify({ fileId: 'f1', filename: 'song.flac', durationSeconds: null }),
       null
     )
+    .run();
+  await env.DB.prepare('UPDATE drafts SET metadata_json = ? WHERE id = ?')
+    .bind(JSON.stringify({ fields: {}, duration_seconds: null, filename: 'song.flac', mime_type: 'audio/flac', ext: 'flac' }), trackId)
     .run();
   const picture = flacPicturePayload({ image: makeJpeg(2, 2) });
   const bytes = makeFlac({
@@ -400,8 +412,10 @@ test('FLAC import publishes a ready track from STREAMINFO and Vorbis tags', asyn
   const store = new Map();
   const stub = stubExternal({ telegramBytes: bytes, dropboxStore: store });
   try {
-    const result = await importTrack(env, trackId, { ext: 'flac' });
-    assert.equal(result.status, 'ready');
+    const result = await processDraft(env, trackId, { ext: 'flac' });
+    assert.equal(result.status, 'awaiting_review');
+    const published = await publishDraft(env, trackId);
+    assert.equal(published.ok, true);
     const row = await env.DB.prepare('SELECT * FROM tracks WHERE id = ?').bind(trackId).first();
     assert.equal(row.title, 'FLAC Song');
     assert.equal(row.artist, 'FLAC Artist');

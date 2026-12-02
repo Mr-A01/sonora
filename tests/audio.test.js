@@ -48,10 +48,11 @@ test('app.js keeps HTMLAudioElement playback and local-file guards', () => {
   assert.ok(!app.includes('SONORA_API') || app.includes('loadManifest'), 'catalog loading intact');
 });
 
-test('service worker never caches media or admin, and is Range-safe by pass-through', () => {
+test('service worker never caches media, and is Range-safe by pass-through', () => {
   const sw = read('sw.js');
   assert.ok(sw.includes('/media/'), 'media pass-through listed');
-  assert.ok(sw.includes('/api/admin/'), 'admin pass-through listed');
+  assert.ok(!sw.includes('isAdminRequest'), 'no admin request guard remains');
+  assert.ok(!sw.includes('/api/admin/'), 'no admin path reference remains');
   assert.ok(!/cache\.put\(req/.test(sw.replace(/cache\.put\(req, copy\)/, '')) || sw.includes('cache.put(req, copy)'),
     'only the shell fetch path writes the cache');
   assert.ok(sw.includes('audio/manifest.json'), 'catalog fallback preserved');
@@ -91,5 +92,5 @@ test('desktop staging copies only player files, never the worker or docs', () =>
 test('worker directory is untouched by the frontend change set', () => {
   /* The worker contract is out of scope: only assert its entry points exist. */
   assert.ok(fs.existsSync(path.join(root, 'cloud/worker/src/index.js')));
-  assert.ok(fs.existsSync(path.join(root, 'cloud/worker/public/admin/index.html')));
+  assert.ok(!fs.existsSync(path.join(root, 'cloud/worker/public/admin/index.html')), 'the web admin SPA was removed');
 });

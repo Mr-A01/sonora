@@ -25,17 +25,9 @@
     ]
   },
   "ai": { "binding": "AI" },
-  // Admin SPA. Served from the Worker origin so cookies stay first-party.
-  "assets": { "directory": "./public" },
   "triggers": { "crons": ["*/15 * * * *"] },
   "vars": {
     "PUBLIC_WORKER_URL": "https://sonora-cloud.nvidiacs03.workers.dev",
-    "ALLOWED_ORIGINS": "https://mhdlabs.github.io",
-    "TRANSCRIPTION_PROVIDER": "cloudflare",
-    "CF_WHISPER_MODEL": "@cf/openai/whisper-large-v3-turbo",
-    "CLEANUP_MODEL": "@cf/qwen/qwen3.8-27b",
-    "METADATA_MODEL": "@cf/qwen/qwen3.8-27b",
-    "PREVIEW_MAX_SECONDS": "30",
-    "TRANSCRIBE_ON_IMPORT": "true"
+    "ALLOWED_ORIGINS": "https://mhdlabs.github.io"
   }
 }

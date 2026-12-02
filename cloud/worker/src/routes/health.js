@@ -5,6 +5,8 @@
 import { nowIso } from '../lib/ids.js';
 import { telegram } from '../services/telegram.js';
 import { checkAccount } from '../services/dropbox.js';
+import { DEFAULT_METADATA_MODEL } from '../services/ai.js';
+import { validateOwnerConfig } from '../services/owner.js';
 
 async function check(name, fn) {
   try {
@@ -44,12 +46,13 @@ export async function healthReport(env) {
   checks.push(
     await check('workers_ai', async () => {
       if (!env.AI) throw new Error('AI binding not configured');
-      const out = await env.AI.run(env.CLEANUP_MODEL || '@cf/qwen/qwen3.8-27b', {
+      const model = env.METADATA_MODEL || DEFAULT_METADATA_MODEL;
+      const out = await env.AI.run(model, {
         messages: [{ role: 'user', content: 'Reply with the single word: ok' }],
         max_tokens: 8,
       });
       const text = out?.choices?.[0]?.message?.content ?? out?.response ?? '';
-      return { model: env.CLEANUP_MODEL || '@cf/qwen/qwen3.8-27b', responded: Boolean(String(text).trim()) };
+      return { model, responded: Boolean(String(text).trim()) };
     })
   );
 
@@ -88,8 +91,8 @@ export async function healthReport(env) {
   return {
     environment: 'deployed-worker',
     checked_at: nowIso(),
-    groq_enabled: Boolean(env.GROQ_API_KEY) && String(env.TRANSCRIPTION_PROVIDER || '') === 'groq',
-    transcription_provider: String(env.TRANSCRIPTION_PROVIDER || 'cloudflare'),
+    owner_configured: validateOwnerConfig(env).ok,
+    ai_model: env.METADATA_MODEL || DEFAULT_METADATA_MODEL,
     checks,
   };
 }

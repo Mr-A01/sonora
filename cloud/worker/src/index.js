@@ -1,14 +1,15 @@
-import { corsHeaders, fail, isAllowedOrigin, json } from './lib/http.js';
+import { corsHeaders, fail, json } from './lib/http.js';
 import { handleWebhook } from './routes/telegram.js';
-import { handleAdmin, handleDropboxCallback } from './routes/admin.js';
-import { getManifest, getLyrics } from './routes/public.js';
+import { handleDropboxCallback } from './routes/dropbox.js';
+import { getManifest } from './routes/public.js';
 import { serveMedia } from './routes/media.js';
 import { handleSignedPreview } from './routes/preview.js';
 import { healthz } from './routes/health.js';
 import { claimJob, finishJob, failJob } from './db/jobs.js';
-import { importTrack } from './jobs/import.js';
+import { getDraft } from './db/drafts.js';
 import { processDraft } from './jobs/draftImport.js';
 import { cleanupTrack } from './jobs/cleanup.js';
+import { earlierUnfinishedDraft } from './jobs/ordering.js';
 
 export default {
   async fetch(request, env) {
@@ -35,11 +36,6 @@ export default {
         return withCors(await getManifest(env));
       }
 
-      const lyricsMatch = path.match(/^\/api\/tracks\/([A-Za-z0-9-]+)\/lyrics$/);
-      if (lyricsMatch && method === 'GET') {
-        return withCors(await getLyrics(env, lyricsMatch[1]));
-      }
-
       const mediaMatch = path.match(/^\/api\/media\/([A-Za-z0-9-]+)(?:\/(cover))?$/);
       if (mediaMatch && (method === 'GET' || method === 'HEAD')) {
         return withCors(await serveMedia(request, env, mediaMatch[1], mediaMatch[2] ? 'cover' : 'audio'));
@@ -56,22 +52,13 @@ export default {
         return withCors(json(await healthz(env)));
       }
 
-      if (path === '/api/admin/dropbox/callback' && method === 'GET') {
+      if (path === '/api/dropbox/callback' && method === 'GET') {
         return await handleDropboxCallback(request, env);
-      }
-
-      if (path.startsWith('/api/admin/')) {
-        if (!isAllowedOrigin(request, env)) return fail(403, 'origin_not_allowed', 'origin is not in ALLOWED_ORIGINS');
-        return withCors(await handleAdmin(request, env, path, method));
       }
 
       return fail(404, 'not_found', 'no such route');
     } catch (err) {
       console.error(JSON.stringify({ category: 'unhandled', path, message: String(err.message).slice(0, 300) }));
-      // readJson raises with a status for client payload errors; surface
-      // those as 4xx instead of masking them as internal errors.
-      if (err.status === 400) return withCors(fail(400, 'bad_request', 'invalid JSON'));
-      if (err.status === 413) return withCors(fail(413, 'payload_too_large', 'payload too large'));
       return withCors(fail(500, 'internal_error', 'internal error'));
     }
   },
@@ -79,6 +66,13 @@ export default {
   /**
    * Queue consumer. Messages carry identifiers only. Every handler is
    * idempotent; failures are recorded in D1 and retried with backoff.
+   *
+   * Ordering gate: for 'import' jobs carrying a draft_id, the job row
+   * is peeked BEFORE claiming. When an earlier unfinished draft from
+   * the same owner exists, the message is retried in 60s WITHOUT
+   * claiming or failing the job, so no attempt is burned and no error
+   * is logged. Legacy import jobs without a draft_id have nothing to
+   * process (the channel pipeline is gone) and are finished + acked.
    */
   async queue(batch, env) {
     for (const message of batch.messages) {
@@ -87,6 +81,35 @@ export default {
         message.ack();
         continue;
       }
+
+      // Peek before claiming so the ordering gate never burns a lease.
+      const peeked = await env.DB.prepare('SELECT * FROM jobs WHERE id = ?').bind(jobId).first();
+      if (!peeked) {
+        message.ack();
+        continue;
+      }
+      if (peeked.type === 'import') {
+        const payload = peeked.payload ? JSON.parse(peeked.payload) : {};
+        if (payload.draft_id != null) {
+          const draft = await getDraft(env.DB, payload.draft_id);
+          if (!draft) {
+            await finishJob(env.DB, jobId);
+            message.ack();
+            continue;
+          }
+          const blocker = await earlierUnfinishedDraft(env.DB, draft);
+          if (blocker) {
+            message.retry({ delaySeconds: 60 });
+            continue;
+          }
+        } else {
+          // Legacy channel import job: nothing to process.
+          await finishJob(env.DB, jobId);
+          message.ack();
+          continue;
+        }
+      }
+
       const job = await claimJob(env.DB, jobId);
       if (!job) {
         // Already finished, leased, or dead — safe to acknowledge.
@@ -98,14 +121,7 @@ export default {
         let result = { ok: true };
         if (job.type === 'import') {
           const payload = job.payload ? JSON.parse(job.payload) : {};
-          // Draft jobs carry only { draft_id }: the draft state machine in
-          // D1 decides what (if anything) still needs doing, so a
-          // redelivered job is safe. Channel jobs carry { ext } and a
-          // track_id, as before.
-          result =
-            payload.draft_id != null
-              ? await processDraft(env, payload.draft_id, payload)
-              : await importTrack(env, job.track_id, payload);
+          result = await processDraft(env, payload.draft_id, payload);
         } else if (job.type === 'cleanup' || job.type === 'repair') {
           result = await cleanupTrack(env, job.track_id);
         }

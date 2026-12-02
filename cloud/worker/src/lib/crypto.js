@@ -12,28 +12,6 @@ function fromB64(str) {
   return out;
 }
 
-export function randomToken(bytes = 32) {
-  return toB64(crypto.getRandomValues(new Uint8Array(bytes)).buffer);
-}
-
-export async function sha256Hex(value) {
-  const digest = await crypto.subtle.digest('SHA-256', enc.encode(value));
-  return [...new Uint8Array(digest)].map((b) => b.toString(16).padStart(2, '0')).join('');
-}
-
-/** PBKDF2-SHA256. Workers cap PBKDF2 iterations below ~100k; we use the max safe value. */
-export const PBKDF2_ITERATIONS = 100000;
-
-export async function hashPassword(password, saltB64 = randomToken(16), iterations = PBKDF2_ITERATIONS) {
-  const key = await crypto.subtle.importKey('raw', enc.encode(password), 'PBKDF2', false, ['deriveBits']);
-  const bits = await crypto.subtle.deriveBits(
-    { name: 'PBKDF2', hash: 'SHA-256', salt: fromB64(saltB64), iterations },
-    key,
-    256
-  );
-  return { hash: toB64(bits), salt: saltB64, iterations };
-}
-
 export function timingSafeEqual(a, b) {
   const x = enc.encode(String(a));
   const y = enc.encode(String(b));

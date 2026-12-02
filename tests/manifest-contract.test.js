@@ -53,6 +53,7 @@ test('service worker never caches API responses and keeps the shell-only list', 
   assert.ok(start > 0 && end > start, 'manifest branch located');
   assert.ok(manifestBranch.includes('fetch(req)'), 'manifest is network-first');
   assert.ok(!manifestBranch.includes('cache.put'), 'manifest responses are never cached');
-  assert.ok(sw.includes('isMediaRequest(url) || isAdminRequest(url)'), 'media and admin traffic pass through untouched');
-  assert.ok(sw.includes('/api/admin/'), 'admin requests are excluded from interception');
+  assert.ok(sw.includes('isMediaRequest(url)'), 'media traffic passes through untouched');
+  assert.ok(!sw.includes('isAdminRequest'), 'no admin guard remains in the service worker');
+  assert.ok(!sw.includes('/api/admin/'), 'no admin path reference remains');
 });

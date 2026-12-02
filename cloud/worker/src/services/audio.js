@@ -6,7 +6,6 @@
  * callers must not treat it as zero.
  */
 import { readMp4, readOgg, readWav } from './tags.js';
-export const PREVIEW_MAX_SECONDS = 30;
 
 const MP3_BITRATES = {
   1: { 1: [0, 32, 64, 96, 128, 160, 192, 224, 256, 288, 320, 352, 384, 416, 448], 2: [0, 32, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320, 384], 3: [0, 32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320] },
@@ -127,6 +126,3 @@ export function probeDuration(bytes, ext) {
   return null; // bin and anything unidentified are never guessed
 }
 
-export function isPreview(durationSeconds, threshold = PREVIEW_MAX_SECONDS) {
-  return Number.isInteger(durationSeconds) && durationSeconds <= threshold;
-}
