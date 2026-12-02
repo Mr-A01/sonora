@@ -138,6 +138,7 @@ function init(el) {
   audioEl = el;
   var AC = window.AudioContext || window.webkitAudioContext;
   if (!AC) return;
+  var outputConnected = false;
   try {
     ctx = new AC();
     try { src = ctx.createMediaElementSource(el); } catch (e) { src = null; }
@@ -165,8 +166,11 @@ function init(el) {
     var sideL = ctx.createGain(); sideL.gain.value = 0.5;
     var sideR = ctx.createGain(); sideR.gain.value = -0.5;
     sideToL = ctx.createGain(); sideToR = ctx.createGain();
+    /* ChannelMergerNode already has immutable channelCount=1 and
+       channelCountMode='explicit'. Its two inputs become L/R outputs.
+       Never assign those read-only-by-spec channel properties: Firefox
+       and Chromium throw InvalidStateError and would abort the whole graph. */
     widthMerger = ctx.createChannelMerger(2);
-    widthMerger.channelCount = 2; widthMerger.channelCountMode = 'explicit'; widthMerger.channelInterpretation = 'speakers';
     node.connect(widthIn); widthIn.connect(widthSplitter);
     widthSplitter.connect(midL, 0); midL.connect(widthMid);
     widthSplitter.connect(midR, 1); midR.connect(widthMid);
@@ -208,6 +212,7 @@ function init(el) {
     analyserNode = ctx.createAnalyser(); analyserNode.fftSize = 2048; analyserNode.smoothingTimeConstant = 0.75;
     node.connect(limiterNode); limiterNode.connect(masterNode);
     masterNode.connect(analyserNode); analyserNode.connect(ctx.destination);
+    outputConnected = true;
     meterSplitter = ctx.createChannelSplitter(2);
     meterL = ctx.createAnalyser(); meterL.fftSize = 512;
     meterR = ctx.createAnalyser(); meterR.fftSize = 512;
@@ -219,7 +224,21 @@ function init(el) {
     applyRate();
     scheduleIR('ambience'); scheduleIR('reverb');
     updateSpatialPosition();
-  } catch (e) { ready = false; }
+  } catch (e) {
+    ready = false;
+    /* Creating the media-element source disconnects the element's native output.
+       If any later DSP node fails to initialize, preserve audible playback
+       by routing the source straight to the AudioContext destination. */
+    try {
+      if (src && ctx && ctx.destination && !outputConnected) {
+        src.connect(ctx.destination);
+        if (ctx.state === 'suspended' && ctx.resume) ctx.resume().catch(function () {});
+      }
+    } catch (fallbackError) {
+      try { console.error('[SONORA] Audio Studio init and direct-output fallback failed.', e, fallbackError); } catch (logError) {}
+    }
+    try { console.error('[SONORA] Audio Studio initialization failed; using direct audio output.', e); } catch (logError2) {}
+  }
 }
 function applyNodes() {
   if (!ready) return;

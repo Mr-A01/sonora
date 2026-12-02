@@ -48,6 +48,17 @@ test('app.js keeps HTMLAudioElement playback and local-file guards', () => {
   assert.ok(!app.includes('SONORA_API') || app.includes('loadManifest'), 'catalog loading intact');
 });
 
+test('remote audio opts into CORS before any source is assigned', () => {
+  const app = read('js/app.js');
+  const created = app.indexOf('var audioEl=new Audio();');
+  const cors = app.indexOf('audioEl.crossOrigin="anonymous";', created);
+  const firstSource = app.indexOf('audioEl.src=', created);
+  assert.ok(created >= 0 && cors > created && firstSource > cors,
+    'crossOrigin must be set before the audio element receives any source');
+  assert.ok(app.includes('on:false,ctx:ctx||null'),
+    'the UI must wait for the real media play event before showing active playback');
+});
+
 test('service worker never caches media, and is Range-safe by pass-through', () => {
   const sw = read('sw.js');
   assert.ok(sw.includes('/media/'), 'media pass-through listed');
