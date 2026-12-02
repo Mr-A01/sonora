@@ -1,9 +1,0 @@
-{
-  "_readme": [
-    "SONORA public catalog. Starts empty by design.",
-    "Tracks are published by the cloud worker (cloud/worker) into D1",
-    "and served by GET /api/manifest.json. This file stays empty unless you deliberately",
-    "hand-manage a static library."
-  ],
-  "tracks": []
-}
