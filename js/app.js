@@ -60,12 +60,22 @@ function addLocalFiles(fileList){
 function playLocal(idx){
   if(idx<0||idx>=localTracks.length)return;
   var lt=localTracks[idx];
-  S.playing={al:'__local__',i:idx,t:0,on:true,ctx:'local'};
-  try{audioEl.onerror=function(){toast('Could not play this file in this browser: '+lt.name);};}catch(e){}
+  S.playing={al:'__local__',i:idx,t:0,on:false,ctx:'local'};
+  try{audioEl.onerror=function(){
+    S.playing.on=false;
+    console.error('local audio element error',{code:audioEl.error&&audioEl.error.code,message:audioEl.error&&audioEl.error.message,src:audioEl.currentSrc||audioEl.src});
+    toast('Could not play this file in this browser: '+lt.name);
+    try{renderMini();renderPlayerIfOpen();syncPlayingRows();}catch(e){}
+  };}catch(e){}
   try{audioEl.src=lt.url;audioEl.currentTime=0;}catch(e){}
   if(window.EQ&&EQ.applyRate)EQ.applyRate();
   var pr=audioEl.play();
-  if(pr&&pr.catch)pr.catch(function(){toast('Could not start audio — this browser may not decode '+lt.ext.toUpperCase());});
+  if(pr&&pr.catch)pr.catch(function(err){
+    S.playing.on=false;
+    console.warn('local play failed',err);
+    toast('Could not start audio — this browser may not decode '+lt.ext.toUpperCase());
+    try{renderMini();renderPlayerIfOpen();syncPlayingRows();}catch(e){}
+  });
   try{renderMini();renderPlayerIfOpen();syncPlayingRows();}catch(e){}
 }
 function removeLocal(idx){
@@ -578,7 +588,7 @@ function togglePlay(){
 }
 function nextTrack(fromEnded){
   if(S.playing.al==='__local__'){
-    if(fromEnded&&S.repeat==='one'){try{audioEl.currentTime=0;}catch(e){}audioEl.play().catch(function(){});S.playing.on=true;renderMini();renderPlayerIfOpen();return;}
+    if(fromEnded&&S.repeat==='one'){try{audioEl.currentTime=0;}catch(e){}audioEl.play().catch(function(err){console.warn('repeat playback failed',err);});renderMini();renderPlayerIfOpen();return;}
     var n=localTracks.length;if(!n)return;
     var ni;
     if(S.shuffle){ni=n<=1?0:Math.floor(Math.random()*n);if(n>1&&ni===S.playing.i)ni=(ni+1)%n;}
@@ -586,7 +596,7 @@ function nextTrack(fromEnded){
     playLocal(ni);return;
   }
   if(!S.playing.al)return;
-  if(fromEnded&&S.repeat==='one'){try{audioEl.currentTime=0;}catch(e){}audioEl.play().catch(function(){});S.playing.on=true;renderMini();renderPlayerIfOpen();return;}
+  if(fromEnded&&S.repeat==='one'){try{audioEl.currentTime=0;}catch(e){}audioEl.play().catch(function(err){console.warn('repeat playback failed',err);});renderMini();renderPlayerIfOpen();return;}
   if(S.queue.length){playRef(S.queue.shift());return;}
   var al=album(S.playing.al);
   var n=al.tracks.length;
