@@ -144,25 +144,13 @@ const EMPTY_KEYBOARD = { inline_keyboard: [] };
 const PUBLISH_SUCCESS_TEXT = '✅ Published successfully.';
 
 /**
- * Closes the review preview after a confirmed publish. Photo previews
- * use captions, so the fallback must not call editMessageText on them.
- * Returns the resulting presentation so callers avoid sending duplicate
- * success messages when the preview itself was replaced.
+ * Replaces the review preview in place after a confirmed publish.
+ * Editing is idempotent and avoids the delete-then-send gap.
  */
 async function closePublishedPreview(env, cq, draft) {
   const chatId = cq.message?.chat?.id ?? draft?.telegram_chat_id;
   const messageId = cq.message?.message_id ?? draft?.preview_message_id;
   if (chatId == null || messageId == null) return 'missing';
-
-  try {
-    await telegram.deleteMessage(env, chatId, messageId);
-    return 'deleted';
-  } catch (err) {
-    console.error(JSON.stringify({
-      category: 'telegram_preview_delete_failed',
-      message: String(err.message).slice(0, 200),
-    }));
-  }
 
   const isPhoto = Boolean(cq.message?.photo?.length || typeof cq.message?.caption === 'string');
   try {
@@ -177,16 +165,26 @@ async function closePublishedPreview(env, cq, draft) {
     }
     return 'replaced';
   } catch (err) {
-    try {
-      await telegram.editMessageReplyMarkup(env, chatId, messageId, EMPTY_KEYBOARD);
-      return 'keyboard_removed';
-    } catch (fallbackError) {
-      console.error(JSON.stringify({
-        category: 'telegram_preview_close_failed',
-        message: String(fallbackError.message || err.message).slice(0, 200),
-      }));
-      return 'failed';
+    // Telegram reports an identical edit as "message is not modified".
+    if (String(err.message || '').toLowerCase().includes('message is not modified')) {
+      return 'replaced';
     }
+    console.error(JSON.stringify({
+      category: 'telegram_publish_confirmation_edit_failed',
+      message: String(err.message || '').slice(0, 200),
+    }));
+  }
+
+  // Keep the original preview if replacement fails; disable repeat approval.
+  try {
+    await telegram.editMessageReplyMarkup(env, chatId, messageId, EMPTY_KEYBOARD);
+    return 'keyboard_removed';
+  } catch (err) {
+    console.error(JSON.stringify({
+      category: 'telegram_publish_preview_keyboard_cleanup_failed',
+      message: String(err.message || '').slice(0, 200),
+    }));
+    return 'failed';
   }
 }
 

@@ -669,6 +669,21 @@ function pgHome(){
  }
  return h;
 }
+function pgMusic(){
+ var tracks=[];
+ ALBUMS.forEach(function(al){(al.tracks||[]).forEach(function(tr,i){tracks.push({al:al,i:i,tr:tr});});});
+ var h='<div class="wrap" style="padding-top:110px"><span class="mn"><span class="ac">SONORA · PUBLIC CATALOG</span></span><h1 class="serif" style="font-size:clamp(36px,5vw,64px);font-weight:400;margin-top:10px">Music.</h1><p class="it" style="max-width:560px">Browse every release and track published to the live catalog.</p>';
+ if(ALBUMS.length){
+  h+='<div class="mgrid" style="margin-top:34px">'+ALBUMS.map(function(al,i){return albumCard(al,i%3===0?'c3':'c2');}).join('')+'</div>';
+  if(tracks.length){
+   h+='<section class="sec" style="padding-top:24px"><div class="wrap">'+railHead('01','Available tracks')+tracks.map(function(x){return trackRow(x.al,x.i,true);}).join('')+'</div></section>';
+  }
+ }else{
+  h+='<p class="it" style="color:var(--mut);padding:36px 0">'+(window.SONORA_CATALOG_ERROR?'The live catalog is temporarily unavailable. Please try again later.':(window.SONORA_CATALOG_STATUS==='loading'?'Loading published music…':'No published tracks yet.'))+'</p>';
+ }
+ h+='</div>';
+ return h;
+}
 function pgAlbum(id){
  var al=album(id);
  if(!al||!al.tracks||!al.tracks.length)return '<div class="wrap" style="padding-top:120px"><h1>Release unavailable</h1><p class="it">This release is not in the live catalog.</p><button class="btn" data-a="nav" data-p="music">Back to music</button></div>';

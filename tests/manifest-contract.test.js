@@ -39,6 +39,17 @@ test('production UI exposes no demo-only sections or bundled audio fallbacks', (
   assert.ok(!data.includes("id:'ev1'"), 'no fictional event dataset');
 });
 
+test('every configured page route resolves to a declared renderer', () => {
+  const app = read('js/app.js');
+  const pages = app.match(/var PAGES\s*=\s*\{([^}]+)\};/);
+  assert.ok(pages, 'page renderer map must exist');
+  const renderers = Array.from(pages[1].matchAll(/:\s*([A-Za-z_$][\w$]*)/g), (match) => match[1]);
+  assert.ok(renderers.length > 0, 'page renderer map must not be empty');
+  for (const renderer of renderers) {
+    assert.ok(app.includes('function ' + renderer + '('), 'missing page renderer: ' + renderer);
+  }
+});
+
 test('player uses manifest file/cover URLs verbatim for playback and art', () => {
   const app = read('js/app.js');
   assert.ok(app.includes('if(tr&&tr.file)return tr.file;'), 'trackAudioUrl returns the manifest file URL verbatim');
