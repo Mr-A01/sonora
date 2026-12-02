@@ -1,5 +1,28 @@
 name: SONORA Cloudflare Production
 
+# Fork / upstream separation — enforced by repository identity, not by the
+# branch name alone. No trigger in this file runs untrusted fork code
+# with access to production secrets, so fork code can never reach them.
+#
+# - Pull requests (any repository): the `test` job only. Production
+#   secrets are referenced exclusively inside the `deploy` job, so a PR
+#   run — including a PR from a fork — can never read them.
+# - Fork (MHDLabs/sonora): push to `main` and manual dispatch also run
+#   only the `test` job. The `deploy` job requires
+#   `github.repository == 'Mr-A01/sonora'`, so the fork can never deploy
+#   Production, apply remote D1 migrations, or call Telegram setWebhook.
+# - Upstream (Mr-A01/sonora): a push to `main`, or a manual dispatch
+#   from `main`, runs the full pipeline — tests, remote D1 migrations,
+#   Worker deploy, webhook registration + verification, and production
+#   smoke tests. This same file works after merge because the gate keys
+#   on repository identity.
+#
+# Production secrets live in the Mr-A01/sonora repository settings only.
+# Required: CLOUDFLARE_API_TOKEN plus the six Worker secrets
+# (TELEGRAM_BOT_TOKEN, TELEGRAM_WEBHOOK_SECRET, TELEGRAM_OWNER_IDS,
+# DROPBOX_APP_KEY, DROPBOX_APP_SECRET, TOKEN_ENCRYPTION_KEY).
+# CLOUDFLARE_ACCOUNT_ID is non-secret configuration (see the deploy job).
+
 on:
   pull_request:
     branches: [main]
@@ -47,7 +70,10 @@ jobs:
   deploy:
     name: Deploy Worker and register Telegram webhook
     needs: test
-    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+    # Production only from the upstream repository, only on main, only
+    # for push / manual dispatch. Fork runs, PR runs, and runs from any
+    # other ref skip this entire job — and with it, every secret below.
+    if: github.repository == 'Mr-A01/sonora' && github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
     runs-on: ubuntu-latest
     env:
       CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
@@ -58,8 +84,6 @@ jobs:
       DROPBOX_APP_KEY: ${{ secrets.DROPBOX_APP_KEY }}
       DROPBOX_APP_SECRET: ${{ secrets.DROPBOX_APP_SECRET }}
       TOKEN_ENCRYPTION_KEY: ${{ secrets.TOKEN_ENCRYPTION_KEY }}
-      ADMIN_BOOTSTRAP_TOKEN: ${{ secrets.ADMIN_BOOTSTRAP_TOKEN }}
-      GROQ_API_KEY: ${{ secrets.GROQ_API_KEY }}
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -76,10 +100,11 @@ jobs:
         run: npm ci
 
       - name: Validate required deployment secrets
+        id: validate-secrets
         shell: bash
         run: |
           set -euo pipefail
-          for name in CLOUDFLARE_API_TOKEN TELEGRAM_BOT_TOKEN TELEGRAM_WEBHOOK_SECRET TELEGRAM_OWNER_IDS DROPBOX_APP_KEY DROPBOX_APP_SECRET TOKEN_ENCRYPTION_KEY ADMIN_BOOTSTRAP_TOKEN; do
+          for name in CLOUDFLARE_API_TOKEN TELEGRAM_BOT_TOKEN TELEGRAM_WEBHOOK_SECRET TELEGRAM_OWNER_IDS DROPBOX_APP_KEY DROPBOX_APP_SECRET TOKEN_ENCRYPTION_KEY; do
             if [[ -z "${!name:-}" ]]; then
               echo "::error::Missing required GitHub Actions secret: $name"
               exit 1
@@ -91,10 +116,12 @@ jobs:
           fi
 
       - name: Apply pending D1 migrations
+        id: migrate
         working-directory: cloud/worker
         run: npx wrangler d1 migrations apply sonora-cloud --remote
 
       - name: Create temporary Worker secrets file
+        id: secrets-file
         working-directory: cloud/worker
         shell: bash
         run: |
@@ -109,7 +136,6 @@ jobs:
             'DROPBOX_APP_KEY',
             'DROPBOX_APP_SECRET',
             'TOKEN_ENCRYPTION_KEY',
-            'ADMIN_BOOTSTRAP_TOKEN',
           ];
           const secrets = {};
           for (const key of required) {
@@ -117,20 +143,22 @@ jobs:
             if (!value) throw new Error(`Missing required secret: ${key}`);
             secrets[key] = value;
           }
-          if (process.env.GROQ_API_KEY) secrets.GROQ_API_KEY = process.env.GROQ_API_KEY;
           const destination = path.join(process.env.RUNNER_TEMP, 'sonora-worker-secrets.json');
           fs.writeFileSync(destination, JSON.stringify(secrets), { mode: 0o600 });
           NODE
 
       - name: Deploy Worker with runtime secrets
+        id: deploy-worker
         working-directory: cloud/worker
         run: npx wrangler deploy --secrets-file "$RUNNER_TEMP/sonora-worker-secrets.json"
 
       - name: Remove temporary secrets file
+        id: cleanup-secrets
         if: always()
         run: rm -f "$RUNNER_TEMP/sonora-worker-secrets.json"
 
       - name: Register and verify Telegram webhook
+        id: webhook
         working-directory: cloud/worker
         shell: bash
         run: |
@@ -154,7 +182,7 @@ jobs:
           payload="$(jq -cn \
             --arg url "$WEBHOOK_URL" \
             --arg secret "$TELEGRAM_WEBHOOK_SECRET" \
-            '{url:$url,secret_token:$secret,allowed_updates:["message","channel_post","callback_query"],drop_pending_updates:false}')"
+            '{url:$url,secret_token:$secret,allowed_updates:["message","callback_query"],drop_pending_updates:false}')"
 
           response="$(curl --fail-with-body --silent --show-error --retry 3 --retry-all-errors \
             --request POST \
@@ -169,7 +197,8 @@ jobs:
 
           echo "Telegram webhook registered and verified: $WEBHOOK_URL"
 
-      - name: Verify deployed Worker health and public manifest
+      - name: Verify deployed Worker health
+        id: health
         working-directory: cloud/worker
         shell: bash
         run: |
@@ -177,9 +206,13 @@ jobs:
           WORKER_URL="$(node --input-type=module <<'NODE'
           import fs from 'node:fs';
           const source = fs.readFileSync('wrangler.jsonc', 'utf8');
-          const match = source.match(/"PUBLIC_WORKER_URL"\\s*:\\s*"([^"]+)"/);
-          if (!match) throw new Error('PUBLIC_WORKER_URL is missing');
-          process.stdout.write(new URL(match[1]).origin);
+          const match = source.match(/"PUBLIC_WORKER_URL"\s*:\s*"([^"]+)"/);
+          if (!match) throw new Error('PUBLIC_WORKER_URL is missing from wrangler.jsonc');
+          const url = new URL(match[1]);
+          if (url.protocol !== 'https:' || url.pathname !== '/' || url.search || url.hash || url.hostname.split('.').includes('example')) {
+            throw new Error('PUBLIC_WORKER_URL must be the real HTTPS Worker origin with no path, query, or fragment');
+          }
+          process.stdout.write(url.origin);
           NODE
           )"
 
@@ -189,7 +222,75 @@ jobs:
             ([.checks[] | select(.name == "queues" and .ok == true)] | length == 1) and
             ([.checks[] | select(.name == "telegram" and .ok == true)] | length == 1)
           ' >/dev/null
+          echo "Production Worker health verified (d1, queues, telegram)."
+
+      - name: Verify public manifest
+        id: manifest
+        working-directory: cloud/worker
+        shell: bash
+        run: |
+          set -euo pipefail
+          WORKER_URL="$(node --input-type=module <<'NODE'
+          import fs from 'node:fs';
+          const source = fs.readFileSync('wrangler.jsonc', 'utf8');
+          const match = source.match(/"PUBLIC_WORKER_URL"\s*:\s*"([^"]+)"/);
+          if (!match) throw new Error('PUBLIC_WORKER_URL is missing from wrangler.jsonc');
+          const url = new URL(match[1]);
+          if (url.protocol !== 'https:' || url.pathname !== '/' || url.search || url.hash || url.hostname.split('.').includes('example')) {
+            throw new Error('PUBLIC_WORKER_URL must be the real HTTPS Worker origin with no path, query, or fragment');
+          }
+          process.stdout.write(url.origin);
+          NODE
+          )"
 
           manifest="$(curl --fail-with-body --silent --show-error --retry 3 --retry-all-errors "$WORKER_URL/api/manifest.json")"
           printf '%s' "$manifest" | jq -e '.tracks | type == "array"' >/dev/null
-          echo "Production Worker health, Telegram connectivity, D1, queues, and manifest verified."
+          echo "Public manifest verified (tracks array present)."
+
+      - name: Report deployed Worker version and URL
+        id: report
+        working-directory: cloud/worker
+        shell: bash
+        run: |
+          set -euo pipefail
+          WORKER_URL="$(node --input-type=module <<'NODE'
+          import fs from 'node:fs';
+          const source = fs.readFileSync('wrangler.jsonc', 'utf8');
+          const match = source.match(/"PUBLIC_WORKER_URL"\s*:\s*"([^"]+)"/);
+          if (!match) throw new Error('PUBLIC_WORKER_URL is missing from wrangler.jsonc');
+          process.stdout.write(new URL(match[1]).origin);
+          NODE
+          )"
+          echo "Deployed Worker URL: $WORKER_URL"
+          echo "Deployed commit (version identifier): ${{ github.sha }}"
+          echo "Repository: ${{ github.repository }} ref: ${{ github.ref }}"
+          npx wrangler --version
+
+      - name: Deployment stage summary
+        id: summary
+        if: always()
+        env:
+          VALIDATE_OUTCOME: ${{ steps.validate-secrets.outcome }}
+          MIGRATE_OUTCOME: ${{ steps.migrate.outcome }}
+          DEPLOY_OUTCOME: ${{ steps.deploy-worker.outcome }}
+          WEBHOOK_OUTCOME: ${{ steps.webhook.outcome }}
+          HEALTH_OUTCOME: ${{ steps.health.outcome }}
+          MANIFEST_OUTCOME: ${{ steps.manifest.outcome }}
+        shell: bash
+        run: |
+          set -uo pipefail
+          failed=0
+          for stage in "secrets-validation:$VALIDATE_OUTCOME" "migration:$MIGRATE_OUTCOME" "deploy:$DEPLOY_OUTCOME" "webhook:$WEBHOOK_OUTCOME" "health:$HEALTH_OUTCOME" "manifest:$MANIFEST_OUTCOME"; do
+            name="${stage%%:*}"
+            outcome="${stage##*:}"
+            echo "stage $name: $outcome"
+            if [[ "$outcome" != "success" ]]; then
+              echo "::error::Production deployment stage failed or did not run: $name ($outcome)"
+              failed=1
+            fi
+          done
+          if [[ "$failed" -ne 0 ]]; then
+            echo "Production deployment FAILED — see the failed stage above. No success is reported."
+            exit 1
+          fi
+          echo "Production deployment succeeded: all stages passed."
