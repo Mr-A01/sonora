@@ -922,7 +922,7 @@ function sRender(q){
  var h=top?'<div class="sres-g">Top result</div><button class="sres-i" data-a="s-top" style="border:1px solid var(--line2);border-radius:14px;padding:16px"><img src="'+top.img+'" style="width:64px;height:64px"><span><span class="t" style="font-size:18px">'+esc(top.t)+'</span><span class="s">'+esc(top.s)+'</span></span><span style="margin-left:auto" class="ibtn fill">'+ic('play',16)+'</span></button>':'';
  Object.keys(res).forEach(function(g){if(res[g].length){h+='<div class="sres-g">'+g+'</div>'+res[g].slice(0,4).map(function(r,i){return '<button class="sres-i" data-a="s-go" data-g="'+g+'" data-i="'+i+'"><img src="'+r.img+'"><span><span class="t">'+esc(r.t)+'</span><span class="s">'+esc(r.s)+'</span></span></button>';}).join('');}});
  window._sres=res;
- B.innerHTML=h||'<p class="it" style="color:var(--mut);padding:30px 0">Nothing found for “'+esc(q)+'”. Try “midnight”, “ambient”, “tokyo”.</p>';
+ B.innerHTML=h||'<p class="it" style="color:var(--mut);padding:30px 0">Nothing found for “'+esc(q)+'”.</p>';
 }
 /* MODAL */
 function openModal(html){$('#modal').classList.add('open');$('#modal').innerHTML='<div class="box">'+html+'</div>';}
