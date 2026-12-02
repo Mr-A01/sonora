@@ -12,6 +12,8 @@ import { getDraft } from '../src/db/drafts.js';
 import { enqueueJob } from '../src/db/jobs.js';
 import {
   MAIN_MENU,
+  mainMenuKeyboard,
+  REMOVE_KEYBOARD,
   parseCommand,
   paginate,
   parseQueueCallback,
@@ -129,16 +131,23 @@ async function seedDraft(env, { status = 'awaiting_review', ownerSequence = 1, m
 
 // --- Menu / command parsing (pure) ---
 
-test('main menu has the five specified buttons in three rows (no Settings button: no real settings exist)', () => {
+test('main menu is an inline keyboard with the seven specified buttons (Library, Add Music, Queue, Dropbox, Status, Settings, Help)', () => {
   assert.deepEqual(
-    MAIN_MENU.keyboard.map((row) => row.map((b) => b.text)),
+    mainMenuKeyboard().inline_keyboard.map((row) => row.map((b) => b.text)),
     [
-      ['🎵 Library', '📥 Import Queue'],
-      ['☁️ Dropbox', '📊 Status'],
+      ['🎵 Music Library', '📥 Add Music'],
+      ['⏳ Import Queue', '☁️ Dropbox'],
+      ['📊 Status', '⚙️ Settings'],
       ['❓ Help'],
     ]
   );
-  assert.equal(MAIN_MENU.is_persistent, true);
+  assert.deepEqual(MAIN_MENU, mainMenuKeyboard(), 'MAIN_MENU is the inline menu markup');
+  assert.deepEqual(REMOVE_KEYBOARD, { remove_keyboard: true });
+  // Every button is a nav callback in the sonoraq namespace.
+  for (const button of mainMenuKeyboard().inline_keyboard.flat()) {
+    assert.ok(parseQueueCallback(button.callback_data), button.text);
+    assert.equal(parseQueueCallback(button.callback_data).id, 'nav');
+  }
 });
 
 test('reply-keyboard labels map to commands; unknown text maps to nothing', () => {
@@ -147,7 +156,12 @@ test('reply-keyboard labels map to commands; unknown text maps to nothing', () =
   assert.deepEqual(parseCommand('☁️ Dropbox'), { command: '/dropbox', arg: '' });
   assert.deepEqual(parseCommand('📊 Status'), { command: '/status', arg: '' });
   assert.deepEqual(parseCommand('❓ Help'), { command: '/help', arg: '' });
-  assert.equal(parseCommand('⚙️ Settings'), null, 'no Settings button exists, so the label maps to nothing');
+  // The new inline labels map the same way when typed or pasted.
+  assert.deepEqual(parseCommand('🎵 Music Library'), { command: '/library', arg: '' });
+  assert.deepEqual(parseCommand('⏳ Import Queue'), { command: '/queue', arg: '' });
+  // Add Music / Settings are nav-only views with no slash command.
+  assert.equal(parseCommand('📥 Add Music'), null);
+  assert.equal(parseCommand('⚙️ Settings'), null);
   assert.deepEqual(parseCommand('/library Aurora'), { command: '/library', arg: 'Aurora' });
   assert.deepEqual(parseCommand('/STATUS'), { command: '/status', arg: '' });
   assert.equal(parseCommand('hello'), null);
@@ -172,11 +186,19 @@ test('queue callback namespace parses strictly', () => {
   assert.equal(parseQueueCallback('sonoraq:lib_page:library'), null);
   assert.equal(parseQueueCallback('sonora:abc:approve'), null);
   assert.deepEqual(parseQueueCallback(queueCallback('queue_retry', 'd1', 2)), { action: 'queue_retry', id: 'd1', page: 2 });
+  // Nav actions accept only the literal id 'nav'; lib_filter only the
+  // two filter values; lib_page only library/drafts.
+  assert.deepEqual(parseQueueCallback('sonoraq:nav_home:nav:0'), { action: 'nav_home', id: 'nav', page: 0 });
+  assert.equal(parseQueueCallback('sonoraq:nav_home:library:0'), null);
+  assert.equal(parseQueueCallback('sonoraq:nav_settings:nav:0')?.action, 'nav_settings');
+  assert.deepEqual(parseQueueCallback('sonoraq:lib_filter:drafts:0'), { action: 'lib_filter', id: 'drafts', page: 0 });
+  assert.equal(parseQueueCallback('sonoraq:lib_filter:evil:0'), null);
+  assert.equal(parseQueueCallback('sonoraq:lib_page:queue:0'), null);
 });
 
 // --- Commands over the webhook ---
 
-test('/start and /help send the menu; unknown owner text gets help + menu', async () => {
+test('/start sends the welcome (with remove_keyboard) plus the inline menu; /help and unknown text send plain help', async () => {
   const env = ownerEnv();
   const stub = stubExternal({});
   try {
@@ -184,13 +206,15 @@ test('/start and /help send the menu; unknown owner text gets help + menu', asyn
     await worker.fetch(webhookRequest(dmTextUpdate({ updateId: 2, messageId: 2, text: '/help' })), env);
     await worker.fetch(webhookRequest(dmTextUpdate({ updateId: 3, messageId: 3, text: 'random words' })), env);
     const sends = botSends(stub);
-    assert.equal(sends.length, 3);
-    for (const send of sends) {
-      assert.deepEqual(send.reply_markup.keyboard, MAIN_MENU.keyboard, 'every help/start reply carries the persistent menu');
-    }
+    assert.equal(sends.length, 4, '/start sends two messages, /help and unknown text one each');
     assert.match(sends[0].text, /Welcome/);
-    assert.match(sends[1].text, /20 MB/);
-    assert.match(sends[2].text, /Send an audio file/);
+    assert.deepEqual(sends[0].reply_markup, REMOVE_KEYBOARD, 'the welcome removes the stale reply keyboard');
+    assert.match(sends[1].text, /Main menu/);
+    assert.deepEqual(sends[1].reply_markup, mainMenuKeyboard(), 'the second /start message carries the inline menu');
+    assert.match(sends[2].text, /20 MB/);
+    assert.equal(sends[2].reply_markup, undefined, '/help carries no menu markup');
+    assert.match(sends[3].text, /Send an audio file/);
+    assert.equal(sends[3].reply_markup, undefined, 'unknown text carries no menu markup');
   } finally {
     stub.restore();
   }
@@ -371,20 +395,27 @@ test('/queue lists drafts and Retry resets a failed draft and re-enqueues it', a
     const waitingId = await seedDraft(env, { status: 'awaiting_review', ownerSequence: 2, messageId: 92 });
     await worker.fetch(webhookRequest(dmTextUpdate({ updateId: 1, messageId: 1, text: '/queue' })), env);
     const list = botSends(stub).at(-1);
-    assert.match(list.text, /failed/);
-    assert.match(list.text, /awaiting_review/);
+    assert.match(list.text, /Failed/);
+    assert.match(list.text, /Ready for review/);
+    assert.doesNotMatch(list.text, /awaiting_review/, 'queue rows use friendly labels, not raw states');
     const retryBtn = list.reply_markup.inline_keyboard.flat().find((b) => b.callback_data?.includes('queue_retry'));
     assert.ok(retryBtn);
     await worker.fetch(webhookRequest(callbackUpdate({ updateId: 2, data: retryBtn.callback_data })), env);
     assert.equal((await getDraft(env.DB, failedId)).status, 'received');
     const job = await env.DB.prepare("SELECT * FROM jobs WHERE payload LIKE ?").bind(`%${failedId}%`).first();
     assert.ok(job, 'retry must enqueue a new import job');
-    // Review re-sends the preview for the awaiting draft.
+    // Review edits the queue message in place with the preview + Back.
     await worker.fetch(
       webhookRequest(callbackUpdate({ updateId: 3, data: queueCallback('queue_review', waitingId, 0) })),
       env
     );
-    assert.ok(botTexts(stub).some((t) => t.includes('Draft preview')));
+    const edits = stub.requests.filter((r) => r.url.includes('/editMessageText'));
+    assert.ok(edits.some((r) => (r.body?.text || '').includes('Draft preview')), 'review must edit in place');
+    const reviewEdit = edits.at(-1);
+    assert.ok(
+      reviewEdit.body.reply_markup.inline_keyboard.flat().some((b) => b.text === '◀️ Back'),
+      'the review preview offers Back to the queue'
+    );
   } finally {
     stub.restore();
   }

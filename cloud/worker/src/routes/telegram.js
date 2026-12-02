@@ -46,9 +46,13 @@ import {
   accountDisplayStatus,
 } from '../services/dropbox.js';
 import {
-  MAIN_MENU,
+  REMOVE_KEYBOARD,
+  mainMenuKeyboard,
+  ADD_MUSIC_TEXT,
   parseCommand,
-  paginate,
+  PAGE_SIZE,
+  pageCount,
+  clampPage,
   libraryRowText,
   trackDetailsText,
   queueRowText,
@@ -56,7 +60,9 @@ import {
   parseQueueCallback,
   libraryKeyboard,
   queueKeyboard,
+  backToMenuButton,
   renderStatusText,
+  renderSettingsText,
   renderErrorsText,
 } from '../services/menus.js';
 
@@ -71,6 +77,8 @@ export const TOO_LARGE_TEXT =
   'This file is larger than about 20 MB, so Telegram cannot deliver it to the bot and it was not downloaded. Telegram itself cannot deliver files over 20 MB.';
 const START_TEXT =
   'Welcome to SONORA. Send an audio file here to create a draft for review, or use the menu below to manage the library, drafts, and storage. Nothing is published without your approval.';
+const MENU_TEXT =
+  'Main menu\n\nChoose an action below. You can also send an audio file at any time to create a draft for review.';
 
 /** Best-effort Telegram send: a failed send never fails the webhook. */
 async function replyText(env, chatId, text, replyMarkup = null) {
@@ -110,6 +118,9 @@ async function editPreviewMessage(env, draft, text, keyboard) {
     });
     return true;
   } catch (err) {
+    // "Message is not modified" means the preview already shows this
+    // content: success, not a failure — never fall back to a duplicate.
+    if (String(err.message || '').includes('message is not modified')) return true;
     console.error(JSON.stringify({ category: 'telegram_edit_failed', message: String(err.message).slice(0, 200) }));
     return false;
   }
@@ -122,12 +133,174 @@ async function editCallbackMessage(env, cq, text, keyboard) {
   try {
     await telegram.editMessageText(env, chatId, messageId, text, { replyMarkup: keyboard });
     return true;
-  } catch {
+  } catch (err) {
+    if (String(err.message || '').includes('message is not modified')) return true;
     return false;
   }
 }
 
 const EMPTY_KEYBOARD = { inline_keyboard: [] };
+
+/** Sends the inline main menu as its own message. */
+async function sendMainMenu(env, chatId) {
+  await replyText(env, chatId, MENU_TEXT, mainMenuKeyboard());
+}
+
+/**
+ * Navigation prefers editing the message the callback came from; when
+ * there is no message to edit (or the edit fails), a new message is
+ * sent instead so the view is never lost.
+ */
+async function editViewOrSend(env, cq, text, keyboard) {
+  const edited = await editCallbackMessage(env, cq, text, keyboard);
+  if (!edited && cq.message?.chat?.id) {
+    await replyText(env, cq.message.chat.id, text, keyboard);
+  }
+  return edited;
+}
+
+const QUEUE_STATUSES = "'received','downloading','processing','awaiting_review','failed'";
+
+/** SQL-level pagination: COUNT first, then one LIMIT/OFFSET page. */
+async function fetchLibraryPage(db, filter, page, ownerId) {
+  if (filter === 'drafts') {
+    const totalRow = await db
+      .prepare(
+        `SELECT COUNT(*) AS n FROM drafts WHERE owner_id = ? AND status IN (${QUEUE_STATUSES})`
+      )
+      .bind(String(ownerId))
+      .first();
+    const total = totalRow?.n ?? 0;
+    const totalPages = pageCount(total, PAGE_SIZE);
+    const safePage = clampPage(page, totalPages);
+    const { results } = await db
+      .prepare(
+        `SELECT * FROM drafts WHERE owner_id = ? AND status IN (${QUEUE_STATUSES})
+         ORDER BY owner_sequence IS NULL, owner_sequence ASC, created_at ASC LIMIT ? OFFSET ?`
+      )
+      .bind(String(ownerId), PAGE_SIZE, safePage * PAGE_SIZE)
+      .all();
+    return { items: results || [], total, totalPages, page: safePage };
+  }
+  const totalRow = await db
+    .prepare(`SELECT COUNT(*) AS n FROM tracks WHERE status = 'ready' AND deleted_at IS NULL`)
+    .first();
+  const total = totalRow?.n ?? 0;
+  const totalPages = pageCount(total, PAGE_SIZE);
+  const safePage = clampPage(page, totalPages);
+  const { results } = await db
+    .prepare(
+      `SELECT * FROM tracks WHERE status = 'ready' AND deleted_at IS NULL
+       ORDER BY ready_at DESC, id DESC LIMIT ? OFFSET ?`
+    )
+    .bind(PAGE_SIZE, safePage * PAGE_SIZE)
+    .all();
+  return { items: results || [], total, totalPages, page: safePage };
+}
+
+async function renderLibraryView(db, filter, page, ownerId) {
+  const { items, totalPages, page: safePage } = await fetchLibraryPage(db, filter, page, ownerId);
+  if (filter === 'drafts') {
+    const text = items.length
+      ? ['Library — Drafts', `Page ${safePage + 1} of ${totalPages}`, '', ...items.map((d, i) => `${safePage * PAGE_SIZE + i + 1}. ${queueRowText(d)}`)].join('\n')
+      : 'No drafts. Send an audio file to create one, or switch to Published.';
+    return { text, keyboard: queueKeyboard(items, safePage, totalPages, { filterRow: true }) };
+  }
+  const text = items.length
+    ? ['Library', `Page ${safePage + 1} of ${totalPages}`, '', ...items.map((t, i) => `${safePage * PAGE_SIZE + i + 1}. ${libraryRowText(t)}`)].join('\n')
+    : 'The library is empty.';
+  return { text, keyboard: libraryKeyboard(items, safePage, totalPages, { filter }) };
+}
+
+async function fetchQueuePage(db, page, ownerId) {
+  const totalRow = await db
+    .prepare(
+      `SELECT COUNT(*) AS n FROM drafts WHERE owner_id = ? AND status IN (${QUEUE_STATUSES})`
+    )
+    .bind(String(ownerId))
+    .first();
+  const total = totalRow?.n ?? 0;
+  const totalPages = pageCount(total, PAGE_SIZE);
+  const safePage = clampPage(page, totalPages);
+  const { results } = await db
+    .prepare(
+      `SELECT * FROM drafts WHERE owner_id = ?
+       AND status IN (${QUEUE_STATUSES})
+       ORDER BY owner_sequence IS NULL, owner_sequence ASC, created_at ASC LIMIT ? OFFSET ?`
+    )
+    .bind(String(ownerId), PAGE_SIZE, safePage * PAGE_SIZE)
+    .all();
+  return { items: results || [], total, totalPages, page: safePage };
+}
+
+async function renderQueueView(db, page, ownerId) {
+  const { items, totalPages, page: safePage } = await fetchQueuePage(db, page, ownerId);
+  const text = items.length
+    ? ['Import queue', `Page ${safePage + 1} of ${totalPages}`, '', ...items.map((d, i) => `${safePage * PAGE_SIZE + i + 1}. ${queueRowText(d)}`)].join('\n')
+    : 'The import queue is empty.';
+  return { text, keyboard: queueKeyboard(items, safePage, totalPages) };
+}
+
+/**
+ * The Dropbox view, shared by the /dropbox command (new message) and
+ * the nav_dropbox callback (message edit). Creating the connect state
+ * is part of rendering: every render mints a fresh 10-minute state.
+ */
+async function buildDropboxView(env, db, ownerId, chatId) {
+  const { results } = await db
+    .prepare(
+      `SELECT id, label, enabled, health, quota_used, quota_total, last_verified_at, display_name
+       FROM dropbox_accounts ORDER BY created_at`
+    )
+    .all();
+  const accounts = results || [];
+  const lines = ['Dropbox accounts', ''];
+  for (const account of accounts) {
+    const quota =
+      account.quota_used != null && account.quota_total != null
+        ? `, ${(account.quota_used / 1024 / 1024).toFixed(1)} / ${(account.quota_total / 1024 / 1024).toFixed(1)} MB used`
+        : '';
+    lines.push(
+      `${account.label || 'Dropbox account'}: ${accountDisplayStatus(account)}${quota}${account.last_verified_at ? `, last verified ${account.last_verified_at}` : ''}`
+    );
+  }
+  if (!accounts.length) lines.push('No Dropbox accounts connected.');
+  const rows = [];
+  try {
+    const state = crypto.randomUUID();
+    await db
+      .prepare('INSERT INTO oauth_states (state, admin_id, owner_id, chat_id, purpose, expires_at) VALUES (?, ?, ?, ?, ?, ?)')
+      .bind(state, '', String(ownerId), String(chatId), 'dropbox_connect', new Date(Date.now() + 10 * 60 * 1000).toISOString())
+      .run();
+    rows.push([{ text: 'Connect Dropbox', url: authorizeUrl(env, { state }) }]);
+  } catch {
+    lines.push('Dropbox connect is unavailable: check the Worker configuration.');
+  }
+  for (const account of accounts) {
+    const buttons = [{ text: `Verify: ${account.label}`, callback_data: queueCallback('dbx_verify', account.id, 0) }];
+    if (account.enabled) {
+      buttons.push({ text: `Disconnect: ${account.label}`, callback_data: queueCallback('dbx_disconnect', account.id, 0) });
+    }
+    rows.push(buttons);
+  }
+  rows.push([backToMenuButton()]);
+  return { text: lines.join('\n'), keyboard: rows.length ? { inline_keyboard: rows } : null };
+}
+
+/** Shared retry for failed drafts (queue_retry and the draft retry button). */
+async function retryDraft(env, db, draft) {
+  const reset = await transitionDraft(db, draft.id, ['failed'], 'received');
+  if (!reset.transitioned) return false;
+  const meta = parseDraftMetadata(draft);
+  const jobId = await enqueueJob(db, { type: 'import', trackId: null, payload: { draft_id: draft.id, ext: meta.ext || 'mp3' } });
+  try {
+    await env.IMPORT_QUEUE.send({ jobId, draftId: draft.id });
+  } catch (err) {
+    console.error(JSON.stringify({ category: 'queue_send_failed', jobId, message: String(err.message).slice(0, 200) }));
+    await recordQueueSendFailure(db, jobId, err.message);
+  }
+  return true;
+}
 
 export async function handleWebhook(request, env) {
   if (!verifyWebhookSecret(env, request.headers.get('x-telegram-bot-api-secret-token'))) {
@@ -220,7 +393,7 @@ async function handleDirectMessage(env, update, message) {
     return handleOwnerText(env, update, message, fromId, message.text);
   }
 
-  await replyText(env, chatId, HELP_TEXT, MAIN_MENU);
+  await replyText(env, chatId, HELP_TEXT);
   await markUpdate(db, update.update_id, 'ignored');
   return json({ ok: true, help: true });
 }
@@ -360,6 +533,22 @@ async function getPendingTrackEdit(db, ownerId) {
 async function handleOwnerText(env, update, message, fromId, text) {
   const db = env.DB;
   const chatId = message.chat.id;
+
+  // Nav-only labels typed or pasted as text: Add Music and Settings
+  // have no slash command, so they are handled here before parsing.
+  const trimmed = typeof text === 'string' ? text.trim() : '';
+  if (trimmed === '📥 Add Music') {
+    await replyText(env, chatId, ADD_MUSIC_TEXT, {
+      inline_keyboard: [[backToMenuButton()]],
+    });
+    await markUpdate(db, update.update_id, 'add_music');
+    return json({ ok: true, addMusic: true });
+  }
+  if (trimmed === '⚙️ Settings') {
+    await handleSettingsCommand(env, update, chatId, fromId);
+    return json({ ok: true, settings: true });
+  }
+
   const parsed = parseCommand(text);
 
   // Commands always win over a pending edit value.
@@ -375,17 +564,20 @@ async function handleOwnerText(env, update, message, fromId, text) {
         await markUpdate(db, update.update_id, 'edit_cancelled');
         return json({ ok: true, edit: 'cancelled' });
       }
-      await replyText(env, chatId, HELP_TEXT, MAIN_MENU);
+      await replyText(env, chatId, HELP_TEXT);
       await markUpdate(db, update.update_id, 'ignored');
       return json({ ok: true, help: true });
     }
     if (command === '/start') {
-      await replyText(env, chatId, START_TEXT, MAIN_MENU);
+      // One message removes the stale reply keyboard; a second message
+      // carries the inline main menu (one reply_markup per message).
+      await replyText(env, chatId, START_TEXT, REMOVE_KEYBOARD);
+      await sendMainMenu(env, chatId);
       await markUpdate(db, update.update_id, 'start');
       return json({ ok: true, start: true });
     }
     if (command === '/help') {
-      await replyText(env, chatId, HELP_TEXT, MAIN_MENU);
+      await replyText(env, chatId, HELP_TEXT);
       await markUpdate(db, update.update_id, 'help');
       return json({ ok: true, help: true });
     }
@@ -416,9 +608,9 @@ async function handleOwnerText(env, update, message, fromId, text) {
       pending_edit: null,
     });
     const updated = await getDraft(db, pending.id);
-    const rendered = await editPreviewMessage(env, updated, buildPreviewText(updated), previewKeyboard(updated.id));
+    const rendered = await editPreviewMessage(env, updated, buildPreviewText(updated), previewKeyboard(updated.id, { status: updated.status }));
     if (!rendered) {
-      await replyText(env, chatId, buildPreviewText(updated), previewKeyboard(updated.id));
+      await replyText(env, chatId, buildPreviewText(updated), previewKeyboard(updated.id, { status: updated.status }));
     }
     await markUpdate(db, update.update_id, 'edit_applied');
     return json({ ok: true, edit: 'applied', draftId: pending.id });
@@ -457,7 +649,7 @@ async function handleOwnerText(env, update, message, fromId, text) {
     return json({ ok: true, edit: 'applied', trackId: trackEdit.track_id });
   }
 
-  await replyText(env, chatId, HELP_TEXT, MAIN_MENU);
+  await replyText(env, chatId, HELP_TEXT);
   await markUpdate(db, update.update_id, 'ignored');
   return json({ ok: true, help: true });
 }
@@ -466,6 +658,10 @@ async function handleLibraryCommand(env, update, chatId, ownerId, query, page) {
   const db = env.DB;
   if (query) {
     // Search mode: first 10 matches on title/artist/album, no pagination.
+    // The query is deliberately NOT carried in callback data: callback
+    // data is capped at 64 bytes and is user-controlled, so a search
+    // query would truncate or need escaping; typed /library <query>
+    // stays the search entry point and the result is a plain list.
     const like = `%${query}%`;
     const { results } = await db
       .prepare(
@@ -483,35 +679,16 @@ async function handleLibraryCommand(env, update, chatId, ownerId, query, page) {
     await markUpdate(db, update.update_id, 'library_search');
     return json({ ok: true, library: 'search', count: rows.length });
   }
-  const { results } = await db
-    .prepare(
-      `SELECT * FROM tracks WHERE status = 'ready' AND deleted_at IS NULL ORDER BY ready_at DESC, id DESC LIMIT 500`
-    )
-    .all();
-  const { pageItems, totalPages, page: safePage } = paginate(results || [], page, 5);
-  const text = pageItems.length
-    ? ['Library', `Page ${safePage + 1} of ${totalPages}`, '', ...pageItems.map((t, i) => `${safePage * 5 + i + 1}. ${libraryRowText(t)}`)].join('\n')
-    : 'The library is empty.';
-  await replyText(env, chatId, text, libraryKeyboard(pageItems, safePage, totalPages));
+  const { text, keyboard } = await renderLibraryView(db, 'published', page, ownerId);
+  await replyText(env, chatId, text, keyboard);
   await markUpdate(db, update.update_id, 'library');
-  return json({ ok: true, library: 'browse', page: safePage });
+  return json({ ok: true, library: 'browse', page });
 }
 
 async function handleQueueCommand(env, update, chatId, ownerId, page) {
   const db = env.DB;
-  const { results } = await db
-    .prepare(
-      `SELECT * FROM drafts WHERE owner_id = ?
-       AND status IN ('received','downloading','processing','awaiting_review','failed')
-       ORDER BY owner_sequence IS NULL, owner_sequence ASC, created_at ASC LIMIT 200`
-    )
-    .bind(String(ownerId))
-    .all();
-  const { pageItems, totalPages, page: safePage } = paginate(results || [], page, 5);
-  const text = pageItems.length
-    ? ['Import queue', `Page ${safePage + 1} of ${totalPages}`, '', ...pageItems.map((d, i) => `${safePage * 5 + i + 1}. ${queueRowText(d)}`)].join('\n')
-    : 'The import queue is empty.';
-  await replyText(env, chatId, text, queueKeyboard(pageItems, safePage, totalPages));
+  const { text, keyboard, page: safePage } = await renderQueueView(db, page, ownerId);
+  await replyText(env, chatId, text, keyboard);
   await markUpdate(db, update.update_id, 'queue');
   return json({ ok: true, queue: true, page: safePage });
 }
@@ -535,48 +712,43 @@ async function handleErrorsCommand(env, update, chatId) {
 }
 
 async function handleDropboxCommand(env, update, chatId, ownerId) {
-  const db = env.DB;
+  const { text, keyboard } = await buildDropboxView(env, env.DB, ownerId, chatId);
+  await replyText(env, chatId, text, keyboard);
+  await markUpdate(env.DB, update.update_id, 'dropbox');
+  return json({ ok: true, dropbox: true });
+}
+
+/** Settings as a command-style view (typed ⚙️ Settings label). */
+async function handleSettingsCommand(env, update, chatId, ownerId) {
+  const report = await healthReport(env);
+  const { keyboard } = await buildSettingsKeyboard(env.DB);
+  await replyText(env, chatId, renderSettingsText(report), keyboard);
+  await markUpdate(env.DB, update.update_id, 'settings');
+  return json({ ok: true, settings: true });
+}
+
+/**
+ * Settings keyboard: only controls that genuinely work. Per-account
+ * Verify/Disconnect reuse the existing Dropbox callbacks; Re-check
+ * re-runs the health report; Dropbox opens the connect/verify view;
+ * Back returns to the main menu. No decorative toggles exist.
+ */
+async function buildSettingsKeyboard(db) {
   const { results } = await db
-    .prepare(
-      `SELECT id, label, enabled, health, quota_used, quota_total, last_verified_at, display_name
-       FROM dropbox_accounts ORDER BY created_at`
-    )
+    .prepare('SELECT id, label, enabled FROM dropbox_accounts ORDER BY created_at')
     .all();
-  const accounts = results || [];
-  const lines = ['Dropbox accounts', ''];
-  for (const account of accounts) {
-    const quota =
-      account.quota_used != null && account.quota_total != null
-        ? `, ${(account.quota_used / 1024 / 1024).toFixed(1)} / ${(account.quota_total / 1024 / 1024).toFixed(1)} MB used`
-        : '';
-    lines.push(
-      `${account.label || 'Dropbox account'}: ${accountDisplayStatus(account)}${quota}${account.last_verified_at ? `, last verified ${account.last_verified_at}` : ''}`
-    );
-  }
-  if (!accounts.length) lines.push('No Dropbox accounts connected.');
   const rows = [];
-  // Connect: a fresh OAuth state is created for this invocation and the
-  // reply carries the authorize URL button. States expire in 10 minutes.
-  try {
-    const state = crypto.randomUUID();
-    await db
-      .prepare('INSERT INTO oauth_states (state, admin_id, owner_id, chat_id, purpose, expires_at) VALUES (?, ?, ?, ?, ?, ?)')
-      .bind(state, '', String(ownerId), String(chatId), 'dropbox_connect', new Date(Date.now() + 10 * 60 * 1000).toISOString())
-      .run();
-    rows.push([{ text: 'Connect Dropbox', url: authorizeUrl(env, { state }) }]);
-  } catch {
-    lines.push('Dropbox connect is unavailable: check the Worker configuration.');
-  }
-  for (const account of accounts) {
+  for (const account of results || []) {
     const buttons = [{ text: `Verify: ${account.label}`, callback_data: queueCallback('dbx_verify', account.id, 0) }];
     if (account.enabled) {
       buttons.push({ text: `Disconnect: ${account.label}`, callback_data: queueCallback('dbx_disconnect', account.id, 0) });
     }
     rows.push(buttons);
   }
-  await replyText(env, chatId, lines.join('\n'), rows.length ? { inline_keyboard: rows } : null);
-  await markUpdate(db, update.update_id, 'dropbox');
-  return json({ ok: true, dropbox: true });
+  rows.push([{ text: '🔄 Re-check status', callback_data: queueCallback('settings_refresh', 'nav', 0) }]);
+  rows.push([{ text: '☁️ Dropbox', callback_data: queueCallback('nav_dropbox', 'nav', 0) }]);
+  rows.push([backToMenuButton()]);
+  return { inline_keyboard: rows };
 }
 
 /**
@@ -590,6 +762,15 @@ async function handleDropboxCommand(env, update, chatId, ownerId) {
 async function handleCallbackQuery(env, update) {
   const db = env.DB;
   const cq = update.callback_query || {};
+  // Private-chat context is required for every callback that carries a
+  // message: a callback from a group/supergroup chat, or an inline
+  // message with no chat at all, gets only a generic answer and changes
+  // nothing. This gate runs before the owner check so a group callback
+  // can never reach a handler, owner or not.
+  if (!cq.message?.chat || cq.message.chat.type !== 'private') {
+    await answerQuery(env, cq.id, 'Not available.');
+    return;
+  }
   const userId = cq.from?.id;
   if (!isOwner(env, userId)) {
     await answerQuery(env, cq.id, 'Not available.');
@@ -741,6 +922,21 @@ async function handleDraftCallback(env, cq, parsed) {
     return;
   }
 
+  if (parsed.action === 'retry') {
+    if (draft.status !== 'failed') {
+      await answerQuery(env, cq.id, 'This draft cannot be retried.');
+      return;
+    }
+    await answerQuery(env, cq.id, 'Retrying…');
+    const ok = await retryDraft(env, db, draft);
+    if (ok) {
+      await replyText(env, chatId, 'Retrying that draft.');
+    } else {
+      await replyText(env, chatId, 'That draft could not be retried.');
+    }
+    return;
+  }
+
   if (parsed.action === 'cancel_edit') {
     const fresh = await getDraft(db, draft.id);
     if (fresh?.pending_edit) {
@@ -765,17 +961,81 @@ async function handleQueueCallback(env, update, cq, parsed) {
     return;
   }
 
+  // --- Inline navigation: answer promptly, then edit in place. ---
+  if (parsed.action === 'nav_home') {
+    await answerQuery(env, cq.id, 'OK');
+    await editViewOrSend(env, cq, MENU_TEXT, mainMenuKeyboard());
+    return;
+  }
+
+  if (parsed.action === 'nav_library') {
+    await answerQuery(env, cq.id, 'OK');
+    const { text, keyboard } = await renderLibraryView(db, 'published', 0, userId);
+    await editViewOrSend(env, cq, text, keyboard);
+    return;
+  }
+
+  if (parsed.action === 'nav_add_music') {
+    await answerQuery(env, cq.id, 'OK');
+    await editViewOrSend(env, cq, ADD_MUSIC_TEXT, { inline_keyboard: [[backToMenuButton()]] });
+    return;
+  }
+
+  if (parsed.action === 'nav_queue') {
+    await answerQuery(env, cq.id, 'OK');
+    const { text, keyboard } = await renderQueueView(db, 0, userId);
+    await editViewOrSend(env, cq, text, keyboard);
+    return;
+  }
+
+  if (parsed.action === 'nav_dropbox') {
+    await answerQuery(env, cq.id, 'OK');
+    if (chatId) {
+      const { text, keyboard } = await buildDropboxView(env, db, userId, chatId);
+      await editViewOrSend(env, cq, text, keyboard);
+    }
+    return;
+  }
+
+  if (parsed.action === 'nav_status') {
+    await answerQuery(env, cq.id, 'OK');
+    const report = await healthReport(env);
+    await editViewOrSend(env, cq, renderStatusText(report), {
+      inline_keyboard: [
+        [{ text: '🔄 Re-check status', callback_data: queueCallback('nav_status', 'nav', 0) }],
+        [backToMenuButton()],
+      ],
+    });
+    return;
+  }
+
+  if (parsed.action === 'nav_help') {
+    await answerQuery(env, cq.id, 'OK');
+    await editViewOrSend(env, cq, HELP_TEXT, { inline_keyboard: [[backToMenuButton()]] });
+    return;
+  }
+
+  if (parsed.action === 'nav_settings' || parsed.action === 'settings_refresh') {
+    await answerQuery(env, cq.id, 'OK');
+    const report = await healthReport(env);
+    const keyboard = await buildSettingsKeyboard(db);
+    await editViewOrSend(env, cq, renderSettingsText(report), keyboard);
+    return;
+  }
+
+  if (parsed.action === 'lib_filter') {
+    await answerQuery(env, cq.id, 'OK');
+    const { text, keyboard } = await renderLibraryView(db, parsed.id, 0, userId);
+    await editViewOrSend(env, cq, text, keyboard);
+    return;
+  }
+
   if (parsed.action === 'lib_page') {
     await answerQuery(env, cq.id, 'OK');
     if (chatId) {
-      const { results } = await db
-        .prepare(`SELECT * FROM tracks WHERE status = 'ready' AND deleted_at IS NULL ORDER BY ready_at DESC, id DESC LIMIT 500`)
-        .all();
-      const { pageItems, totalPages, page: safePage } = paginate(results || [], parsed.page, 5);
-      const text = pageItems.length
-        ? ['Library', `Page ${safePage + 1} of ${totalPages}`, '', ...pageItems.map((t, i) => `${safePage * 5 + i + 1}. ${libraryRowText(t)}`)].join('\n')
-        : 'The library is empty.';
-      await editCallbackMessage(env, cq, text, libraryKeyboard(pageItems, safePage, totalPages));
+      const filter = parsed.id === 'drafts' ? 'drafts' : 'published';
+      const { text, keyboard } = await renderLibraryView(db, filter, parsed.page, userId);
+      await editCallbackMessage(env, cq, text, keyboard);
     }
     return;
   }
@@ -869,19 +1129,8 @@ async function handleQueueCallback(env, update, cq, parsed) {
   if (parsed.action === 'queue_page') {
     await answerQuery(env, cq.id, 'OK');
     if (chatId) {
-      const { results } = await db
-        .prepare(
-          `SELECT * FROM drafts WHERE owner_id = ?
-           AND status IN ('received','downloading','processing','awaiting_review','failed')
-           ORDER BY owner_sequence IS NULL, owner_sequence ASC, created_at ASC LIMIT 200`
-        )
-        .bind(String(userId))
-        .all();
-      const { pageItems, totalPages, page: safePage } = paginate(results || [], parsed.page, 5);
-      const text = pageItems.length
-        ? ['Import queue', `Page ${safePage + 1} of ${totalPages}`, '', ...pageItems.map((d, i) => `${safePage * 5 + i + 1}. ${queueRowText(d)}`)].join('\n')
-        : 'The import queue is empty.';
-      await editCallbackMessage(env, cq, text, queueKeyboard(pageItems, safePage, totalPages));
+      const { text, keyboard } = await renderQueueView(db, parsed.page, userId);
+      await editCallbackMessage(env, cq, text, keyboard);
     }
     return;
   }
@@ -892,12 +1141,19 @@ async function handleQueueCallback(env, update, cq, parsed) {
       await answerQuery(env, cq.id, 'Not available.');
       return;
     }
-    if (draft.status !== 'awaiting_review') {
+    // Both awaiting-review and failed drafts can be reviewed: a failed
+    // draft's preview carries Retry/Discard instead of Publish/Edit.
+    if (!['awaiting_review', 'failed'].includes(draft.status)) {
       await answerQuery(env, cq.id, 'This draft is no longer awaiting review.');
       return;
     }
     await answerQuery(env, cq.id, 'OK');
-    if (chatId) await replyText(env, chatId, buildPreviewText(draft), previewKeyboard(draft.id));
+    const keyboard = previewKeyboard(draft.id, {
+      status: draft.status,
+      backCallback: queueCallback('queue_page', 'queue', parsed.page),
+    });
+    const edited = await editCallbackMessage(env, cq, buildPreviewText(draft), keyboard);
+    if (!edited && chatId) await replyText(env, chatId, buildPreviewText(draft), keyboard);
     return;
   }
 
@@ -912,20 +1168,8 @@ async function handleQueueCallback(env, update, cq, parsed) {
       return;
     }
     await answerQuery(env, cq.id, 'Retrying…');
-    const reset = await transitionDraft(db, draft.id, ['failed'], 'received');
-    if (!reset.transitioned) {
-      if (chatId) await replyText(env, chatId, 'That draft could not be retried.');
-      return;
-    }
-    const meta = parseDraftMetadata(draft);
-    const jobId = await enqueueJob(db, { type: 'import', trackId: null, payload: { draft_id: draft.id, ext: meta.ext || 'mp3' } });
-    try {
-      await env.IMPORT_QUEUE.send({ jobId, draftId: draft.id });
-    } catch (err) {
-      console.error(JSON.stringify({ category: 'queue_send_failed', jobId, message: String(err.message).slice(0, 200) }));
-      await recordQueueSendFailure(db, jobId, err.message);
-    }
-    if (chatId) await replyText(env, chatId, 'Retrying that draft.');
+    const ok = await retryDraft(env, db, draft);
+    if (chatId) await replyText(env, chatId, ok ? 'Retrying that draft.' : 'That draft could not be retried.');
     return;
   }
 
@@ -979,7 +1223,7 @@ async function handleQueueCallback(env, update, cq, parsed) {
     const keyboard = {
       inline_keyboard: [[
         { text: 'Yes, disconnect', callback_data: queueCallback('dbx_disconnect_confirm', account.id, 0) },
-        { text: 'No', callback_data: queueCallback('noop', account.id, 0) },
+        { text: 'No', callback_data: queueCallback('nav_dropbox', 'nav', 0) },
       ]],
     };
     if (chatId) await replyText(env, chatId, `Disconnect "${account.label}"? Its stored files are never deleted, but the account stops serving media until reconnected.`, keyboard);

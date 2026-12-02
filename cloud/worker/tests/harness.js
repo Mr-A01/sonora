@@ -134,6 +134,29 @@ export function stubExternal({
     } catch {
       apiArg = null;
     }
+    // Multipart (FormData) Telegram calls: expose the caption as the
+    // request body text so tests can assert on photo captions, and
+    // record that a photo part was present.
+    let formCaption = null;
+    let formPhoto = false;
+    let formReplyMarkup = null;
+    if (init.body && typeof init.body.get === 'function') {
+      try {
+        const caption = init.body.get('caption');
+        if (typeof caption === 'string') formCaption = caption;
+        formPhoto = Boolean(init.body.get('photo'));
+        const markup = init.body.get('reply_markup');
+        if (typeof markup === 'string') {
+          try {
+            formReplyMarkup = JSON.parse(markup);
+          } catch {
+            formReplyMarkup = null;
+          }
+        }
+      } catch {
+        // A malformed form body is recorded without a caption.
+      }
+    }
     const chunkLength =
       init.body instanceof Uint8Array
         ? init.body.length
@@ -148,10 +171,21 @@ export function stubExternal({
       apiArgParsed: apiArg,
       chunkLength,
       sessionOffset: apiArg?.cursor?.offset ?? null,
-      body: parsedBody,
+      body: parsedBody ?? (formCaption != null || formReplyMarkup != null
+        ? { text: formCaption, caption: formCaption, reply_markup: formReplyMarkup }
+        : null),
+      photo: formPhoto,
     });
 
     if (u.includes('/sendMessage') || u.includes('/editMessageText')) {
+      return jsonResponse({ ok: true, result: { message_id: 4242, chat: { id: parsedBody?.chat_id ?? 0 } } });
+    }
+    // Photo (multipart) and keyboard-only edits: same canned result as
+    // sendMessage so preview/status flows stay fully stubbed offline.
+    if (u.includes('/sendPhoto')) {
+      return jsonResponse({ ok: true, result: { message_id: 4242, chat: { id: 0 } } });
+    }
+    if (u.includes('/editMessageReplyMarkup')) {
       return jsonResponse({ ok: true, result: { message_id: 4242, chat: { id: parsedBody?.chat_id ?? 0 } } });
     }
     if (u.includes('/answerCallbackQuery')) {

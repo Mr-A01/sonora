@@ -190,20 +190,34 @@ public media route, never this one.
 
 ### 4.3 Telegram UI: menu, commands, callbacks
 
-The persistent reply keyboard (`MAIN_MENU` in `src/services/menus.js`,
-`resize_keyboard`, `is_persistent`) has five buttons in three rows:
+The main navigation is an **inline keyboard** (`mainMenuKeyboard()` in
+`src/services/menus.js`) with seven buttons:
 
-| Button | Maps to |
+| Button | Opens |
 |---|---|
-| 🎵 Library | `/library` |
-| 📥 Import Queue | `/queue` |
-| ☁️ Dropbox | `/dropbox` |
-| 📊 Status | `/status` |
-| ❓ Help | `/help` |
+| 🎵 Music Library | Library (published + drafts filter) |
+| 📥 Add Music | Import instructions (formats, 20 MB limit) |
+| ⏳ Import Queue | Drafts, ordered by `owner_sequence` |
+| ☁️ Dropbox | Accounts, Connect / Verify / Disconnect |
+| 📊 Status | Live health report |
+| ⚙️ Settings | Real configuration state + wired actions |
+| ❓ Help | Help text |
 
-There is no Settings button: no real settings functionality exists (the
-legacy `settings` table is unused), so no decorative Settings entry is
-shown.
+Navigation edits the existing bot message in place
+(`editMessageText`/`editMessageReplyMarkup`); a new message is sent only
+when editing is impossible. `/start` sends the welcome text, removes the
+legacy reply keyboard exactly once (`remove_keyboard`), and then sends
+the inline menu as its own message. `parseCommand` still maps the old
+reply-keyboard labels (owners may have the old keyboard cached) and all
+eight slash commands.
+
+**Settings is real, not decorative.** The Settings view shows only true
+live state from `healthReport` — owner allowlist configured (yes/no,
+never the ids), per-account Dropbox health, the centralized AI model id,
+queue binding presence, and Dropbox-only storage — plus only actions
+that genuinely work: per-account Verify/Disconnect shortcuts, a Dropbox
+shortcut, and Re-check (re-runs the health report). There are no toggles
+and no Help redirect. The legacy `settings` table remains unused.
 
 `parseCommand` normalizes owner text: a reply-keyboard label, or a leading
 command with an optional argument. Commands always win over a pending edit
@@ -212,9 +226,11 @@ value. The commands are:
 - `/start` — welcome text + menu. `/help` — help text + menu. The help text
   states the import rule (send audio, drafts wait for review, nothing
   publishes automatically, ~20 MB Telegram limit) and lists the commands.
-- `/library` — published tracks, 5 per page, newest first (up to 500 rows
-  fetched, then paginated in memory). Each row has a details button and a
-  Delete button. Details show title/artist/album/year/genre/duration/status
+- `/library` — published tracks, 5 per page, newest first, via SQL
+  `COUNT` + `LIMIT`/`OFFSET` pagination (never the whole library in one
+  message). Each row has a details button and a Delete button. A
+  Published/Drafts filter lists `awaiting_review`/`processing`/failed
+  drafts with Review/Retry/Discard actions. Details show title/artist/album/year/genre/duration/status
   plus per-field edit buttons (via `sonora:` callbacks) and a delete flow
   with an explicit Yes/No confirmation. Editing a published track stores a
   `pending_edits` row; the owner's next text reply is the new value
@@ -226,9 +242,10 @@ value. The commands are:
 - `/library <text>` — search mode: first 10 matches on title/artist/album,
   newest first. Search mode is **not** paginated; say so, do not imply pages.
 - `/queue` — the owner's drafts in `received`/`downloading`/`processing`/
-  `awaiting_review`/`failed`, ordered by `owner_sequence`, 5 per page.
-  Buttons: Review (awaiting review), Retry (failed), Discard (awaiting
-  review or failed).
+  `awaiting_review`/`failed`, ordered by `owner_sequence`, 5 per page via
+  SQL pagination. Rows show a friendly status label plus the sanitized,
+  truncated failure reason for failed drafts. Buttons: Review (awaiting
+  review), Retry (failed), Discard (awaiting review or failed).
 - `/dropbox` — account list with display status and quota, a Connect
   button (fresh single-use OAuth state, 10-minute expiry), and per-account
   Verify / Disconnect buttons (Disconnect asks for confirmation first).
@@ -241,11 +258,42 @@ value. The commands are:
 - `/cancel` — clears a pending draft edit and a pending published-track
   edit; if neither existed, answers with the help text.
 
+**Add Music** (`📥 Add Music`) is instructions only, deliberately
+stateless: it explains the supported formats and the 20 MB limit and
+tells the owner to send the file. Sending an audio file or audio
+document works with or without opening it — there is no awaiting-audio
+intent state to expire. Oversized files are refused before any download
+(the `file_size` check in the webhook plus the `getFile`/`downloadFile`
+guards).
+
+**Progress** is one status message per draft: its id is stored in the
+draft's `metadata_json` document (`status_message_id`, no schema change),
+created on the downloading transition and edited in place on later
+transitions (Processing metadata, Ready for review, Failed), best-effort
+only — a failed edit never fails the job and never spawns extra
+messages. Labels map honestly onto real states (`processing` covers
+upload + AI together); nothing claims an upload or a publish until it
+succeeded.
+
+**Preview:** when validated cover bytes exist, the preview is sent as a
+Telegram photo (`sendPhoto`, multipart) with the full preview text
+(title/artist/album/year/genre/duration/format/file-size/status) as the
+caption and the same inline keyboard; any photo failure falls back to
+the text preview. The raw audio is deliberately **not** sent via
+`sendAudio` (up to 20 MB re-buffered through the Worker risks
+memory/time limits); the signed preview-URL button gives the owner
+Range-capable playback instead. No Dropbox token, storage path, or
+credential ever appears in preview text or keyboards.
+
 Callback data carries ids and actions only, never values, in two
 namespaces: `sonora:{draftId}:{action}[:field]` for draft actions
 (`approve`, `edit_meta`, `edit_field`, `discard`, `cancel_edit`,
-`edit_track`) and `sonoraq:{action}:{id}:{page}` for navigation and
-library/queue/Dropbox actions. Both are strictly parsed; anything else is
+`edit_track`, `retry`) and `sonoraq:{action}:{id}:{page}` for navigation
+(`nav_home`, `lib_filter`, `settings_refresh`, …) and
+library/queue/Dropbox actions. Callback handlers gate on private-chat
+context first (a callback from a group/supergroup, or an inline message
+with no chat, is answered generically and changes nothing), then on the
+owner allowlist. Both are strictly parsed; anything else is
 answered generically and changes nothing. Every callback is answered —
 promptly, before any slow work — including forged or stale ones. Draft
 callbacks re-fetch the draft, re-check allowlist + draft ownership + state.
@@ -448,11 +496,30 @@ in the pipeline.
   for fields whose value the model changed or suggested; unchanged fields
   keep their input origin. A field the model returns unchanged is not
   labelled `ai-suggested`.
-- AI failure (no `AI` binding, provider error, invalid output) never fails
-  the import: deterministic values are kept, the result carries `skipped`
-  (`ai_unavailable` / `provider_error` / `invalid_output`), and
-  `ai_metadata_failed` is recorded in `error_log`. The import continues to
-  Dropbox upload and review.
+- AI failure (no `AI` binding, provider error, invalid output, timeout,
+  rate limit, capacity, quota exhaustion) never fails the import:
+  deterministic values are kept, the result carries `skipped`
+  (`ai_unavailable` / `provider_error` / `invalid_output` / `timeout` /
+  `rate_limit` / `capacity_unavailable` / `quota_exhausted`, classified by
+  `classifyAiError` in `src/services/ai.js` without logging provider
+  content), and `ai_metadata_failed` is recorded in `error_log`. The
+  import continues to Dropbox upload and review. Quota/capacity failures
+  never retry: the `skipped` path does not throw, so the job cannot loop
+  on an exhausted allocation.
+- Budget (centralized constants in `src/services/ai.js`): exactly one
+  `env.AI.run` call per import (no retry loop), `max_tokens` 512, a 20 s
+  timeout (`AI_TIMEOUT_MS`), and every filename/caption/context string
+  truncated to 500 characters before prompt construction. The prompt
+  contains text metadata only — audio bytes are never sent to the model.
+  The free Workers AI Neurons allocation is finite; it is not unlimited
+  free inference. When it is exhausted, cleanup falls back
+  deterministically and the import continues.
+- Model: `DEFAULT_METADATA_MODEL = '@cf/meta/llama-3.3-70b-instruct-fp8-fast'`
+  in `src/services/ai.js`; optional `METADATA_MODEL` env override (not set
+  in `wrangler.jsonc`). Verify availability in the Workers AI catalog
+  before changing the default. The health check probes this same model
+  under the same 20 s timeout (only the classified reason is ever
+  surfaced, never provider error content).
 - Boundary (verified in code): `cleanMetadataWithAi` handles all six
   fields, but `buildDraftMetadata` carries only the five draft fields
   (title/artist/album/year/genre) into the preview document, and
@@ -460,10 +527,6 @@ in the pipeline.
   The cleaned `language` value is therefore not shown in the preview, not
   editable, and not stored on the published track. Do not document language
   as a published field.
-- Model: `DEFAULT_METADATA_MODEL = '@cf/qwen/qwen3.8-27b'` in
-  `src/services/ai.js`; optional `METADATA_MODEL` env override (not set in
-  `wrangler.jsonc`). Verify availability in the Workers AI catalog before
-  changing the default. The health check probes this same model.
 
 ## 10. Dropbox storage and OAuth
 
@@ -505,6 +568,27 @@ in the pipeline.
   writes the same ID-derived path and is idempotent. Downloads stream the
   Dropbox response body through without buffering the file in Worker
   memory; the caller's `Range` header is forwarded unchanged.
+- Scopes and access type (code facts + console requirement): the code
+  requests **no** `scope` parameter in the authorize URL — it asks only
+  for `response_type=code`, `token_access_type=offline`, the exact
+  redirect URI, and the one-time state. Dropbox therefore grants
+  **whatever scopes are enabled on the app's Permissions tab**, so the
+  console configuration decides what the authorization requires. The
+  code needs exactly four scopes (see OPERATIONS §7): `account_info.read`,
+  `files.metadata.read`, `files.content.read`, `files.content.write`.
+  **No team scope may be enabled** — any Team API permission on the app
+  makes Dropbox demand a work-account sign-in ("Please sign in with a
+  work account"), which is what blocked the production OAuth flow.
+  Storage paths are absolute root-relative (`/SONORA/...`, shared across
+  accounts, no path-root handling), so the app must be **Full Dropbox**;
+  an App Folder app nests files under `Apps/<name>/SONORA/...` and does
+  not satisfy the architecture. Access type generally cannot be changed
+  after app creation: if the production app is an App Folder app, a
+  Business-API app, or otherwise unfixable in place, the owner needs a
+  new app (new key/secret, console registration, secret rotation,
+  redeploy, re-authorize). Tokens are per-app, and with zero connected
+  accounts and no uploads yet, no D1 data is stranded — the owner
+  confirms before deleting the old app.
 
 ## 11. Diagnostics
 

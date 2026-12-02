@@ -229,20 +229,30 @@ test('preview shows extracted provenance from tags and filename fallback', async
     assert.equal(draft.status, 'awaiting_review');
     assert.ok(store.has(`/SONORA/audio/${draft.id}/original.mp3`));
     assert.ok(store.has(`/SONORA/covers/${draft.id}/cover.jpg`));
-    const previews = botTexts(stub, '/sendMessage').filter((t) => t.includes('Draft preview'));
-    assert.equal(previews.length, 1, 'exactly one preview message');
-    const text = previews[0];
+    // With cover art the preview is a photo: the caption carries the
+    // preview text. Collect preview text from both sendMessage and
+    // sendPhoto requests.
+    const previewRequests = stub.requests.filter((r) =>
+      (r.url.includes('/sendMessage') || r.url.includes('/sendPhoto')) && (r.body?.text || '').includes('Draft preview')
+    );
+    assert.equal(previewRequests.length, 1, 'exactly one preview message');
+    assert.ok(previewRequests[0].url.includes('/sendPhoto'), 'cover art must be sent as a photo');
+    assert.equal(previewRequests[0].photo, true, 'a photo part must be present');
+    const text = previewRequests[0].body.text;
     assert.match(text, /Title: Night Signal \(extracted\)/);
     assert.match(text, /Artist: Aurora \(extracted\)/);
     assert.match(text, /Album: Northern Lights \(extracted\)/);
     assert.match(text, /Duration: 3:20/);
     assert.match(text, /Cover: present/);
+    assert.match(text, /Format: MP3/);
+    assert.match(text, /Status: Ready for review/);
     assert.doesNotMatch(text, /Lyrics:/, 'no lyrics are extracted or shown');
+    assert.doesNotMatch(text, /dropbox|\/SONORA\//i, 'no storage paths or provider names leak into the preview');
     assert.match(text, /nothing is published automatically/i);
     // Callback data carries ids and actions only, never metadata values.
     // (The keyboard also carries a signed Preview audio url button; only
     // callback buttons are asserted here.)
-    const send = sentMessages(stub, '/sendMessage').find((r) => (r.body?.text || '').includes('Draft preview'));
+    const send = previewRequests[0];
     const callbackData = send.body.reply_markup.inline_keyboard
       .flat()
       .filter((b) => b.callback_data)
@@ -272,6 +282,8 @@ test('preview uses filename-derived provenance when no tags exist', async () => 
     assert.match(previews[0], /Title: Lonely Road \(filename-derived\)/);
     assert.match(previews[0], /Artist: Somebody \(filename-derived\)/);
     assert.match(previews[0], /Cover: absent/);
+    assert.match(previews[0], /Format: MP3/);
+    assert.match(previews[0], /Status: Ready for review/);
     assert.doesNotMatch(previews[0], /ai-suggested/, 'no AI ran, so the label must not appear');
   } finally {
     stub.restore();
@@ -315,17 +327,21 @@ test('metadata edit flow: field keyboard, NFC normalization, user-confirmed prov
     );
     const pending = await getDraft(env.DB, draftId);
     assert.equal(pending.pending_edit, 'title');
-    const edited = await (
+    // The preview is re-rendered in place with the new value. The job
+    // already edited the status message during processing, so count
+    // only the edits made after the edit reply.
+    const editsBefore = botTexts(stub, '/editMessageText').length;
+    const edited2 = await (
       await worker.fetch(webhookRequest(dmTextUpdate({ updateId: 52, messageId: 20, text: 'ا\u0653واز' })), env)
     ).json();
-    assert.equal(edited.edit, 'applied');
+    assert.equal(edited2.edit, 'applied');
     const after = await getDraft(env.DB, draftId);
     assert.equal(after.pending_edit, null);
     const meta = JSON.parse(after.metadata_json);
     assert.equal(meta.fields.title.value, '\u0622واز', 'NFC must compose alef+maddah into آ');
     assert.equal(meta.fields.title.provenance, 'user-confirmed');
     // The preview is re-rendered in place with the new value.
-    const edits = botTexts(stub, '/editMessageText');
+    const edits = botTexts(stub, '/editMessageText').slice(editsBefore);
     assert.equal(edits.length, 1);
     assert.match(edits[0], /Title: آواز \(user-confirmed\)/);
   } finally {
@@ -441,6 +457,7 @@ test('oversized DM file fails the draft honestly and downloads nothing', async (
     assert.equal(draft.status, 'failed');
     assert.equal(draft.failure_reason, 'file_too_large');
     assert.equal(sentMessages(stub, '/file/bot').length, 0, 'the file must not be downloaded');
+    assert.equal(sentMessages(stub, '/getFile').length, 0, 'getFile must not even be called for an oversized file');
     const replies = botTexts(stub, '/sendMessage');
     assert.ok(replies.some((t) => t.includes('20 MB')));
     assert.ok(replies.every((t) => !t.includes('/admin/') && !t.toLowerCase().includes('direct upload')), 'the refusal must not mention any admin/direct-upload path');

@@ -71,6 +71,52 @@ export const telegram = {
       text,
       ...(replyMarkup ? { reply_markup: replyMarkup } : {}),
     }),
+  /**
+   * Additive: replaces only the inline keyboard of an existing message,
+   * leaving its text/caption untouched. Used by inline navigation so a
+   * view switch never re-sends content.
+   */
+  editMessageReplyMarkup: (env, chatId, messageId, replyMarkup) =>
+    call(env, 'editMessageReplyMarkup', {
+      chat_id: chatId,
+      message_id: messageId,
+      reply_markup: replyMarkup ?? { inline_keyboard: [] },
+    }),
+  /**
+   * Additive: sends cover-art bytes as a photo with a caption.
+   * Multipart/form-data only — the JSON `call` helper cannot carry
+   * bytes. Error surfacing matches `call`: a non-ok Bot API response
+   * throws TelegramError, so callers can fall back to a text message.
+   * No sendAudio method exists by design: see jobs/draftImport.js.
+   */
+  async sendPhoto(env, chatId, photoBytes, { caption = null, replyMarkup = null, filename = 'cover.jpg', mime = 'image/jpeg' } = {}) {
+    const form = new FormData();
+    form.append('chat_id', String(chatId));
+    form.append('photo', new Blob([photoBytes], { type: mime }), filename);
+    if (caption) form.append('caption', caption);
+    if (replyMarkup) form.append('reply_markup', JSON.stringify(replyMarkup));
+    let res;
+    try {
+      res = await fetch(api(env, 'sendPhoto'), { method: 'POST', body: form });
+    } catch (err) {
+      throw new TelegramError(`telegram network error: ${err.message}`, { code: 'network' });
+    }
+    let payload = null;
+    try {
+      payload = await res.json();
+    } catch {
+      payload = null;
+    }
+    if (!res.ok || !payload?.ok) {
+      const description = payload?.description || `HTTP ${res.status}`;
+      throw new TelegramError(description, {
+        status: res.status,
+        retryAfter: payload?.parameters?.retry_after || 0,
+        code: payload?.error_code ? String(payload.error_code) : 'api_error',
+      });
+    }
+    return payload.result;
+  },
   answerCallbackQuery: (env, callbackQueryId, text = null) =>
     call(env, 'answerCallbackQuery', {
       callback_query_id: callbackQueryId,

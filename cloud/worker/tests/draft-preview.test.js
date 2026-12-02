@@ -296,8 +296,12 @@ test('the Telegram preview message carries a working signed Preview audio button
       env
     );
     assert.equal((await getDraft(env.DB, body.draftId)).status, 'awaiting_review');
+    // With cover art the preview is a photo; the caption carries the
+    // preview text and the keyboard rides on the photo request.
     const send = stub.requests.find(
-      (r) => r.url.includes('/sendMessage') && (r.body?.text || '').includes('Draft preview')
+      (r) =>
+        (r.url.includes('/sendMessage') || r.url.includes('/sendPhoto')) &&
+        (r.body?.text || '').includes('Draft preview')
     );
     assert.ok(send, 'a preview message must be sent');
     const buttons = send.body.reply_markup.inline_keyboard.flat();

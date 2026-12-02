@@ -5,7 +5,7 @@
 import { nowIso } from '../lib/ids.js';
 import { telegram } from '../services/telegram.js';
 import { checkAccount } from '../services/dropbox.js';
-import { DEFAULT_METADATA_MODEL } from '../services/ai.js';
+import { DEFAULT_METADATA_MODEL, AI_TIMEOUT_MS, classifyAiError } from '../services/ai.js';
 import { validateOwnerConfig } from '../services/owner.js';
 
 async function check(name, fn) {
@@ -47,10 +47,24 @@ export async function healthReport(env) {
     await check('workers_ai', async () => {
       if (!env.AI) throw new Error('AI binding not configured');
       const model = env.METADATA_MODEL || DEFAULT_METADATA_MODEL;
-      const out = await env.AI.run(model, {
-        messages: [{ role: 'user', content: 'Reply with the single word: ok' }],
-        max_tokens: 8,
-      });
+      // Bounded probe: the same timeout + classification as metadata
+      // cleanup, so a hung, rate-limited, or quota-exhausted model can
+      // never hang a health check. Only the classified reason is ever
+      // surfaced — never provider error content.
+      let out;
+      try {
+        out = await Promise.race([
+          env.AI.run(model, {
+            messages: [{ role: 'user', content: 'Reply with the single word: ok' }],
+            max_tokens: 8,
+          }),
+          new Promise((_, reject) =>
+            setTimeout(() => reject(Object.assign(new Error('AI probe timed out'), { name: 'AiTimeoutError', code: 'AI_TIMEOUT' })), AI_TIMEOUT_MS)
+          ),
+        ]);
+      } catch (err) {
+        throw new Error(`AI probe failed: ${classifyAiError(err)}`);
+      }
       const text = out?.choices?.[0]?.message?.content ?? out?.response ?? '';
       return { model, responded: Boolean(String(text).trim()) };
     })
