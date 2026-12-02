@@ -170,3 +170,76 @@ test('account display status mapping', () => {
   assert.equal(accountDisplayStatus({ enabled: 1, health: 'revoked' }), 'Needs reconnect');
   assert.equal(accountDisplayStatus(null), 'Disconnected');
 });
+
+const PRODUCTION_ORIGIN = 'https://sonora-cloud.nvidiacs03.workers.dev';
+const PRODUCTION_REDIRECT_URI = `${PRODUCTION_ORIGIN}/api/dropbox/callback`;
+
+test('production authorize URL carries the exact redirect URI, encoded exactly once', () => {
+  const env = fakeEnv({ PUBLIC_WORKER_URL: PRODUCTION_ORIGIN, DROPBOX_APP_KEY: 'app-key' });
+  assert.equal(dropboxRedirectUri(env), PRODUCTION_REDIRECT_URI);
+  const url = authorizeUrl(env, { state: 'prod-state-1' });
+  const parsed = new URL(url);
+  assert.equal(parsed.hostname, 'www.dropbox.com');
+  assert.equal(parsed.pathname, '/oauth2/authorize');
+  // Decoding the parameter yields the exact callback URL — no trailing
+  // slash, no extra path, no different host.
+  assert.equal(parsed.searchParams.get('redirect_uri'), PRODUCTION_REDIRECT_URI);
+  assert.equal(parsed.searchParams.get('response_type'), 'code');
+  assert.equal(parsed.searchParams.get('token_access_type'), 'offline');
+  assert.equal(parsed.searchParams.get('client_id'), 'app-key');
+  assert.equal(parsed.searchParams.get('state'), 'prod-state-1');
+  // The raw query carries the single-encoded form, never a double-encoded one.
+  assert.match(url, /redirect_uri=https%3A%2F%2Fsonora-cloud\.nvidiacs03\.workers\.dev%2Fapi%2Fdropbox%2Fcallback/);
+  assert.doesNotMatch(url, /%253A|%252F/, 'redirect_uri must not be double-encoded');
+  assert.doesNotMatch(url, /admin/);
+});
+
+test('authorize URL exposes no app secret or encryption key', () => {
+  const env = fakeEnv({
+    PUBLIC_WORKER_URL: PRODUCTION_ORIGIN,
+    DROPBOX_APP_KEY: 'app-key',
+    DROPBOX_APP_SECRET: 'app-secret-value',
+    TOKEN_ENCRYPTION_KEY: 'encryption-key-value',
+  });
+  const url = authorizeUrl(env, { state: 's-secret-check' });
+  assert.doesNotMatch(url, /app-secret-value|encryption-key-value/);
+});
+
+test('token exchange uses the same redirect_uri as the authorization URL', async () => {
+  const env = fakeEnv({ PUBLIC_WORKER_URL: PRODUCTION_ORIGIN, DROPBOX_APP_KEY: 'app-key' });
+  const expected = new URL(authorizeUrl(env, { state: 'exchange-1' })).searchParams.get('redirect_uri');
+  assert.equal(expected, PRODUCTION_REDIRECT_URI);
+
+  await seedState(env, { state: 'exchange-1' });
+  const original = globalThis.fetch;
+  const bodies = [];
+  globalThis.fetch = async (url, init = {}) => {
+    if (String(url).includes('oauth2/token')) {
+      bodies.push(String(init.body ?? ''));
+      return new Response(JSON.stringify({ refresh_token: 'refresh-token-9', account_id: 'dbid:xyz' }), {
+        headers: { 'content-type': 'application/json' },
+      });
+    }
+    if (String(url).includes('/sendMessage')) {
+      return new Response(JSON.stringify({ ok: true, result: { message_id: 1 } }), {
+        headers: { 'content-type': 'application/json' },
+      });
+    }
+    return original(url, init);
+  };
+  try {
+    const res = await handleDropboxCallback(
+      new Request(`${PRODUCTION_ORIGIN}/api/dropbox/callback?code=code-9&state=exchange-1`),
+      env
+    );
+    assert.equal(res.status, 200);
+    assert.equal(bodies.length, 1, 'exactly one token exchange');
+    const exchanged = new URLSearchParams(bodies[0]);
+    assert.equal(exchanged.get('grant_type'), 'authorization_code');
+    assert.equal(exchanged.get('code'), 'code-9');
+    assert.equal(exchanged.get('redirect_uri'), expected, 'exchange must reuse the authorize-step redirect_uri');
+    assert.doesNotMatch(await res.text(), /refresh-token-9/);
+  } finally {
+    globalThis.fetch = original;
+  }
+});
