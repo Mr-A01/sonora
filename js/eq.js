@@ -224,7 +224,7 @@ function init(el) {
     updateSpatialPosition();
   } catch (e) {
     ready = false;
-    /* createMediaElementSource() disconnects the element's native output.
+    /* Creating the media-element source disconnects the element's native output.
        If any later DSP node fails to initialize, preserve audible playback
        by routing the source straight to the AudioContext destination. */
     try {
