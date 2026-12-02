@@ -67,13 +67,19 @@ function dmTextUpdate({ updateId, messageId, chatId = OWNER, fromId = OWNER, tex
   };
 }
 
-function callbackUpdate({ updateId, fromId = OWNER, data, chatId = OWNER, messageId = 4242 }) {
+function callbackUpdate({ updateId, fromId = OWNER, data, chatId = OWNER, messageId = 4242, hasPhoto = false }) {
+  const message = { message_id: messageId, chat: { id: chatId, type: 'private' }, text: 'Draft preview' };
+  if (hasPhoto) {
+    delete message.text;
+    message.caption = 'Draft preview';
+    message.photo = [{ file_id: 'cover-file', file_unique_id: 'cover-unique', width: 100, height: 100 }];
+  }
   return {
     update_id: updateId,
     callback_query: {
       id: `cq-${updateId}`,
       from: { id: fromId },
-      message: { message_id: messageId, chat: { id: chatId, type: 'private' } },
+      message,
       data,
     },
   };
@@ -528,12 +534,12 @@ test('callback with a wrong webhook secret is rejected before any handling', asy
 
 test('approve publishes a ready track visible in the manifest, idempotently', async () => {
   const { env, stub, draft } = await driveToReview({
-    bytes: makeMp3({ seconds: 200, id3: { title: 'Night Signal', artist: 'Aurora' } }),
+    bytes: makeMp3({ seconds: 200, id3: { title: 'Night Signal', artist: 'Aurora', cover: makeJpeg() } }),
   });
   try {
     const draftId = draft.id;
     const res = await worker.fetch(
-      webhookRequest(callbackUpdate({ updateId: 100, data: `sonora:${draftId}:approve` })),
+      webhookRequest(callbackUpdate({ updateId: 100, data: `sonora:${draftId}:approve`, hasPhoto: true })),
       env
     );
     assert.equal(res.status, 200);
@@ -546,10 +552,20 @@ test('approve publishes a ready track visible in the manifest, idempotently', as
     assert.equal(manifest.tracks[0].id, draftId);
     assert.equal(manifest.tracks[0].title, 'Night Signal');
 
+    const firstDelete = sentMessages(stub, '/deleteMessage');
+    assert.equal(firstDelete.length, 1, 'the photo preview is deleted after publish');
+    assert.equal(firstDelete[0].body.chat_id, OWNER);
+    assert.equal(firstDelete[0].body.message_id, 4242);
+    const confirmations = botTexts(stub, '/sendMessage').filter((t) => t === '✅ Published successfully.');
+    assert.equal(confirmations.length, 1, 'only one short success message is sent after a confirmed publish');
+    assert.equal(sentMessages(stub, '/editMessageText').filter((r) => r.body.text?.includes('Status: Published')).length, 0);
+
     // Double-tap: a second approval answers "already done" and changes nothing.
-    await worker.fetch(webhookRequest(callbackUpdate({ updateId: 101, data: `sonora:${draftId}:approve` })), env);
+    await worker.fetch(webhookRequest(callbackUpdate({ updateId: 101, data: `sonora:${draftId}:approve`, hasPhoto: true })), env);
     const answers = sentMessages(stub, '/answerCallbackQuery').map((r) => r.body.text);
     assert.ok(answers.includes('Already published.'));
+    assert.equal(sentMessages(stub, '/deleteMessage').length, 2, 'a stale repeated callback also closes the old preview');
+    assert.equal(botTexts(stub, '/sendMessage').filter((t) => t === '✅ Published successfully.').length, 1, 'a repeated callback does not send duplicate success notices');
     assert.equal((await env.DB.prepare("SELECT COUNT(*) AS n FROM tracks WHERE status='ready'").first()).n, 1);
     const manifest2 = await (await worker.fetch(new Request('https://sonora.test/api/manifest.json'), env)).json();
     assert.equal(manifest2.tracks.length, 1);
@@ -571,6 +587,8 @@ test('approve is blocked while title or artist is missing', async () => {
     assert.ok(answers.includes('Publishing…'), 'the callback is answered before publishing work');
     const notices = botTexts(stub, '/sendMessage');
     assert.ok(notices.some((t) => t.includes('artist')), 'the owner must be told what is missing');
+    assert.ok(!notices.includes('✅ Published successfully.'), 'a blocked publish never claims success');
+    assert.equal(sentMessages(stub, '/deleteMessage').length, 0, 'a blocked preview remains available for editing');
     assert.equal((await getDraft(env.DB, draftId)).status, 'awaiting_review');
     assert.equal((await env.DB.prepare('SELECT status FROM tracks WHERE id = ?').bind(draftId).first()).status, 'processing');
     const manifest = await (await worker.fetch(new Request('https://sonora.test/api/manifest.json'), env)).json();
