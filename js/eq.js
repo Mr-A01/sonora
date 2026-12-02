@@ -138,6 +138,7 @@ function init(el) {
   audioEl = el;
   var AC = window.AudioContext || window.webkitAudioContext;
   if (!AC) return;
+  var outputConnected = false;
   try {
     ctx = new AC();
     try { src = ctx.createMediaElementSource(el); } catch (e) { src = null; }
@@ -211,6 +212,7 @@ function init(el) {
     analyserNode = ctx.createAnalyser(); analyserNode.fftSize = 2048; analyserNode.smoothingTimeConstant = 0.75;
     node.connect(limiterNode); limiterNode.connect(masterNode);
     masterNode.connect(analyserNode); analyserNode.connect(ctx.destination);
+    outputConnected = true;
     meterSplitter = ctx.createChannelSplitter(2);
     meterL = ctx.createAnalyser(); meterL.fftSize = 512;
     meterR = ctx.createAnalyser(); meterR.fftSize = 512;
@@ -228,7 +230,7 @@ function init(el) {
        If any later DSP node fails to initialize, preserve audible playback
        by routing the source straight to the AudioContext destination. */
     try {
-      if (src && ctx && ctx.destination) {
+      if (src && ctx && ctx.destination && !outputConnected) {
         src.connect(ctx.destination);
         if (ctx.state === 'suspended' && ctx.resume) ctx.resume().catch(function () {});
       }
