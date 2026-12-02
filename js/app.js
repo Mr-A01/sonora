@@ -710,7 +710,7 @@ function render(){
 }
 function renderNav(){
  var links=[['music','Music']];
- $('#nav').innerHTML='<button class="brand" data-a="nav" data-p="home"><i></i>SONORA</button><nav class="nav-c">'+links.map(function(l){return '<button class="'+(S.page===l[0]?'on':'')+'" data-a="nav" data-p="'+l[0]+'">'+l[1]+'</button>';}).join('')+'</nav><div class="nav-r"><button class="ib" data-a="search" aria-label="Search">'+ic('search',17)+'</button><button class="txt" data-a="nav" data-p="library">Library</button><button class="ib" data-a="nav" data-p="stats" aria-label="Profile">'+ic('user',17)+'</button></div>';
+ $('#nav').innerHTML='<button class="brand" data-a="nav" data-p="home"><i></i>SONORA</button><nav class="nav-c">'+links.map(function(l){return '<button class="'+(S.page===l[0]?'on':'')+'" data-a="nav" data-p="'+l[0]+'">'+l[1]+'</button>';}).join('')+'</nav><div class="nav-r"><button class="ib" data-a="search" aria-label="Search">'+ic('search',17)+'</button><button class="txt" data-a="nav" data-p="library">Library</button></div>';
 }
 function renderMnav(){
  $('#mnav').innerHTML=[['home','home','Home'],['search','search','Search'],['library','lib','Library']].map(function(x){return '<button class="'+(S.page===x[0]?'on':'')+'" data-a="'+(x[0]==='search'?'search':'nav')+'" data-p="'+x[0]+'">'+ic(x[1],18)+x[2]+'</button>';}).join('');
