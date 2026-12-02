@@ -908,7 +908,7 @@ async function handleDraftCallback(env, cq, parsed) {
 
     if (isPublished) {
       const previewState = await closePublishedPreview(env, cq, updated);
-      if (previewState !== 'replaced') {
+      if (previewState !== 'replaced' && !result.already) {
         await replyText(env, chatId, PUBLISH_SUCCESS_TEXT);
       }
     } else if (result.error === 'missing_fields') {
