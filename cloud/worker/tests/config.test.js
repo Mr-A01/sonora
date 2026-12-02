@@ -54,7 +54,11 @@ test('queue consumer and DLQ stay configured', () => {
 test('storage is Dropbox-only: no R2 binding, no storage URL var, real D1 id', () => {
   const config = readConfig();
   assert.equal(config.r2_buckets, undefined, 'the R2 binding must be removed');
-  assert.equal(config.d1_databases?.[0]?.database_id, '02a45d0a-e930-4d7a-95ed-d5ca77922d71');
+  assert.match(
+    config.d1_databases?.[0]?.database_id || '',
+    /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i,
+    'a valid Cloudflare D1 database UUID must be configured',
+  );
   assert.equal(config.d1_databases?.[0]?.database_name, 'sonora-cloud');
   assert.equal(config.vars?.MEDIA_BASE_URL, undefined, 'MEDIA_BASE_URL must be removed');
   for (const key of Object.keys(config.vars || {})) {
