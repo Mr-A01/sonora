@@ -34,8 +34,9 @@ stored in Dropbox and published as a live catalog for the player.
 - **Cloud catalog** — the player reads `GET /api/manifest.json` when
   `window.SONORA_API` is set; otherwise it uses the static, empty
   `audio/manifest.json`.
-- **Telegram-only management** — a persistent reply-keyboard menu
-  (Library, Import Queue, Dropbox, Status, Help) and commands
+- **Telegram-only management** — an inline-keyboard menu
+  (Music Library, Add Music, Import Queue, Dropbox, Status, Settings,
+  Help) that edits messages in place, and commands
   `/start`, `/help`, `/dropbox`, `/queue`, `/library`, `/status`,
   `/errors`, `/cancel`, guarded by an owner allowlist that fails closed.
   There is no web management interface of any kind.

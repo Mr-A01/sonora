@@ -8,7 +8,13 @@
  * filename/caption context supplied by the caller (evidence), never
  * from the model alone. AI failure never fails an import.
  */
-import { DEFAULT_METADATA_MODEL } from './ai.js';
+import {
+  DEFAULT_METADATA_MODEL,
+  AI_MAX_TOKENS,
+  AI_TIMEOUT_MS,
+  truncateAiContext,
+  classifyAiError,
+} from './ai.js';
 
 export const META_FIELDS = ['title', 'artist', 'album', 'year', 'genre', 'language'];
 
@@ -119,33 +125,76 @@ export function safeParse(text) {
  * changed or suggested, and the input origin otherwise; on AI failure
  * or invalid output returns { values, origin, skipped } with the
  * original values preserved.
+ *
+ * Budget (see services/ai.js): exactly ONE env.AI.run call per import
+ * (no retry loop), max_tokens AI_MAX_TOKENS, input strings truncated
+ * to the context cap, and a bounded AI_TIMEOUT_MS timer. The prompt
+ * contains only text metadata — never audio bytes. This runs only in
+ * the background queue job (processDraft); it is never called from
+ * the webhook. `options.timeoutMs` exists only so tests can inject a
+ * small budget; production callers omit it and get AI_TIMEOUT_MS.
+ * Timeout, rate-limit, quota, and capacity failures never throw:
+ * they return a precise `skipped` reason and deterministic values.
  */
-export async function cleanMetadataWithAi(env, values, context = {}) {
+export async function cleanMetadataWithAi(env, values, context = {}, options = {}) {
   const input = { ...(values || {}) };
   const inputOrigin = { ...(context.origin || {}) };
   if (!env?.AI) return { values: input, origin: inputOrigin, skipped: 'ai_unavailable' };
 
   const model = env.METADATA_MODEL || DEFAULT_METADATA_MODEL;
+  const opts = options || {};
+  const timeoutMs =
+    Number.isFinite(opts.timeoutMs) && opts.timeoutMs > 0 ? opts.timeoutMs : AI_TIMEOUT_MS;
+  const filename = truncateAiContext(context.filename);
+  const caption = truncateAiContext(context.caption);
+  // Bound the values sent to the model; the returned `input` above is
+  // untouched, so a truncated prompt can never truncate stored values.
+  const promptValues = {};
+  for (const [field, value] of Object.entries(input)) {
+    promptValues[field] = typeof value === 'string' ? truncateAiContext(value) : value;
+  }
   const prompt = [
     'Clean and normalize the music metadata below. Reply with JSON only: {"title"?:string,"artist"?:string,"album"?:string,"year"?:number,"genre"?:string,"language"?:string}.',
     'Rules: preserve Persian script and Unicode exactly; normalize whitespace and punctuation; do not translate; do not invent a release year — omit year unless it is clearly evidenced by the filename or caption context; omit any field you are not confident about.',
-    `Current values: ${JSON.stringify(input)}`,
-    `Filename: ${context.filename || ''}`,
-    `Caption: ${context.caption || ''}`,
+    `Current values: ${JSON.stringify(promptValues)}`,
+    `Filename: ${filename}`,
+    `Caption: ${caption}`,
   ].join('\n');
 
   let response;
   try {
-    response = await env.AI.run(model, {
+    // One call only (AI_MAX_CALLS_PER_IMPORT = 1): no retry loop, so a
+    // quota/capacity/rate-limit failure cannot amplify usage.
+    const runPromise = env.AI.run(model, {
       messages: [
         { role: 'system', content: 'You clean music metadata. Output JSON only.' },
         { role: 'user', content: prompt },
       ],
       temperature: 0.1,
-      max_tokens: 512,
+      max_tokens: AI_MAX_TOKENS,
     });
-  } catch {
-    return { values: input, origin: inputOrigin, skipped: 'provider_error' };
+    let timer;
+    const timeoutPromise = new Promise((_, reject) => {
+      timer = setTimeout(() => {
+        const err = new Error('Workers AI request timed out');
+        err.code = 'AI_TIMEOUT';
+        err.name = 'AiTimeoutError';
+        reject(err);
+      }, timeoutMs);
+    });
+    try {
+      response = await Promise.race([runPromise, timeoutPromise]);
+    } finally {
+      clearTimeout(timer);
+    }
+  } catch (err) {
+    return { values: input, origin: inputOrigin, skipped: classifyAiError(err) };
+  }
+
+  // A returned (non-thrown) provider error payload is classified the
+  // same way as a thrown one; no private content is logged or returned.
+  if (response && typeof response === 'object' && response.error != null) {
+    return { values: input, origin: inputOrigin, skipped: classifyAiError(response.error) };
   }
 
   const content = response?.choices?.[0]?.message?.content ?? response?.response ?? '';
@@ -155,7 +204,7 @@ export async function cleanMetadataWithAi(env, values, context = {}) {
     if (parsed === null) return { values: input, origin: inputOrigin, skipped: 'invalid_output' };
   }
 
-  const evidence = `${context.filename || ''} ${context.caption || ''}`;
+  const evidence = `${filename} ${caption}`;
   const merged = { ...input };
   const origin = { ...inputOrigin };
   for (const [field, value] of Object.entries(validated)) {

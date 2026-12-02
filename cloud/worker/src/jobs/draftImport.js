@@ -18,13 +18,14 @@ import { resolveMetadata, cleanMetadataWithAi } from '../services/metadata.js';
 import { uploadFile, pickAccount, checkAccount } from '../services/dropbox.js';
 import { beginOperation, completeOperation, failOperation } from '../services/storage.js';
 import { telegram } from '../services/telegram.js';
-import { getDraft, transitionDraft } from '../db/drafts.js';
+import { getDraft, transitionDraft, updateDraftFields } from '../db/drafts.js';
 import {
   buildDraftMetadata,
   parseDraftMetadata,
   buildPreviewText,
   previewKeyboard,
   draftFields,
+  sanitizeFailureReason,
 } from '../services/drafts.js';
 import { recordError } from '../services/errors.js';
 import { cleanupTrack } from './cleanup.js';
@@ -77,8 +78,71 @@ async function failDraftTerminal(env, draft, reason, notice) {
     failureReason: reason,
   });
   await failTrackRow(db, draft.id, reason);
+  // Best-effort: the one status message, if it exists, now says Failed.
+  // No new message is created here — the notice below is the owner's
+  // explanation, and creating a second message would be spam.
+  await updateDraftProgress(env, draft.id, { label: 'Failed', create: false, reason });
   if (notice) await notifyOwner(env, draft.telegram_chat_id, notice);
   return { ok: true, failed: reason };
+}
+
+/**
+ * Rate-limited progress: ONE status message per draft, edited on state
+ * transitions only (Downloading, Processing metadata, Ready for review,
+ * Failed). The message id lives in the draft's metadata_json document
+ * as `status_message_id` — no schema change. The message is created on
+ * the first transition (downloading); later transitions edit it. Any
+ * failure to send or edit is swallowed: progress never fails the job
+ * and never falls back to extra messages. Labels map honestly onto
+ * real draft states — 'processing' covers the Dropbox upload and the
+ * AI metadata cleanup together, with no invented substates, and
+ * nothing claims upload or publish until it has succeeded.
+ */
+async function updateDraftProgress(env, draftId, { label, create = true, reason = null } = {}) {
+  const db = env.DB;
+  let draft;
+  try {
+    draft = await getDraft(db, draftId);
+  } catch {
+    return;
+  }
+  if (!draft?.telegram_chat_id) return;
+  const meta = parseDraftMetadata(draft);
+  const text =
+    `Import status: ${label}\nFile: ${meta.filename || draft.id}` +
+    (reason ? `\n${sanitizeFailureReason(reason)}` : '');
+  try {
+    if (meta.status_message_id) {
+      await telegram.editMessageText(env, draft.telegram_chat_id, meta.status_message_id, text);
+    } else if (create) {
+      const sent = await telegram.sendMessage(env, draft.telegram_chat_id, text);
+      if (sent?.message_id) {
+        // Re-read before writing so a concurrent metadata write is not
+        // clobbered; the id is the only field added here.
+        const fresh = await getDraft(db, draftId);
+        if (fresh) {
+          const next = { ...parseDraftMetadata(fresh), status_message_id: sent.message_id };
+          await updateDraftFields(db, draftId, { metadata_json: JSON.stringify(next) });
+        }
+      }
+    }
+  } catch {
+    // Best-effort only: progress failures never fail the job.
+  }
+}
+
+/**
+ * Cover bytes for the rich preview, or null. The tag reader already
+ * validates artwork (JPEG/PNG magic, readable dimensions, ≤512 KiB);
+ * this re-checks size and type defensively so an unvalidated blob can
+ * never reach the Telegram API.
+ */
+function validCoverBytes(cover) {
+  if (!cover) return null;
+  const bytes = cover.data ?? cover.bytes ?? null;
+  if (!(bytes instanceof Uint8Array) || !bytes.length || bytes.length > 512 * 1024) return null;
+  if (cover.mime !== 'image/jpeg' && cover.mime !== 'image/png') return null;
+  return { bytes, mime: cover.mime };
 }
 
 /**
@@ -195,6 +259,7 @@ export async function processDraft(env, draftId, meta = {}) {
     const started = await transitionDraft(db, draftId, ['received', 'downloading'], 'downloading');
     if (!started.transitioned) return { ok: true, skipped: 'state_changed' };
     draft = started.draft;
+    await updateDraftProgress(env, draftId, { label: 'Downloading' });
 
     let bytes;
     try {
@@ -238,6 +303,7 @@ export async function processDraft(env, draftId, meta = {}) {
     const processing = await transitionDraft(db, draftId, ['downloading', 'processing'], 'processing');
     if (!processing.transitioned) return { ok: true, skipped: 'state_changed' };
     draft = processing.draft;
+    await updateDraftProgress(env, draftId, { label: 'Processing metadata' });
 
     const analysis = analyzeAudio(bytes, ext, {
       durationSeconds: stored.duration_seconds ?? null,
@@ -294,14 +360,17 @@ export async function processDraft(env, draftId, meta = {}) {
       coverPresent: Boolean(id3.cover),
       coverMime: id3.cover?.mime ?? null,
     });
-
-    // Re-check state immediately before sending: a concurrent job may
-    // already have reached awaiting_review, and the preview must be sent
-    // exactly once per draft.
+    // Carry the progress message id across the metadata rebuild so the
+    // one status message keeps being edited instead of duplicated.
     const fresh = await getDraft(db, draftId);
     if (!fresh || fresh.status !== 'processing') return { ok: true, skipped: 'state_changed' };
+    const freshMeta = parseDraftMetadata(fresh);
+    if (freshMeta.status_message_id) nextMeta.status_message_id = freshMeta.status_message_id;
 
-    const previewDraft = { ...fresh, metadata_json: JSON.stringify(nextMeta) };
+    // The preview is sent on the single path into awaiting_review, so
+    // it is rendered with that status: the transition below runs only
+    // after this send succeeds.
+    const previewDraft = { ...fresh, status: 'awaiting_review', metadata_json: JSON.stringify(nextMeta) };
     // Signed preview link for the owner (absolute URLs only: Telegram
     // rejects relative ones, and a missing/invalid origin must never
     // break the preview message itself). Best-effort: without a
@@ -313,9 +382,35 @@ export async function processDraft(env, draftId, meta = {}) {
     } catch (err) {
       console.error(JSON.stringify({ category: 'draft_preview_url_failed', message: String(err.message).slice(0, 200) }));
     }
-    const sent = await telegram.sendMessage(env, draft.telegram_chat_id, buildPreviewText(previewDraft), {
-      replyMarkup: previewKeyboard(draftId, { previewUrl }),
-    });
+    // Rich preview: when validated cover bytes exist, the cover is
+    // sent as a Telegram photo with the preview text as its caption and
+    // the same inline keyboard; otherwise the text preview is sent.
+    // The raw audio file is deliberately NOT sent via sendAudio: the
+    // audio can be up to 20 MB, and re-buffering it through the Worker
+    // for a multipart upload risks memory/time limits, while the signed
+    // preview-URL button already gives the owner Range-capable
+    // playback of the stored file. A failed photo send falls back to
+    // the text preview so the review is never lost.
+    const previewText = buildPreviewText(previewDraft);
+    const previewKb = previewKeyboard(draftId, { previewUrl, status: 'awaiting_review' });
+    const cover = validCoverBytes(id3.cover);
+    let sent = null;
+    if (cover) {
+      try {
+        sent = await telegram.sendPhoto(env, draft.telegram_chat_id, cover.bytes, {
+          caption: previewText,
+          replyMarkup: previewKb,
+          filename: cover.mime === 'image/png' ? 'cover.png' : 'cover.jpg',
+          mime: cover.mime,
+        });
+      } catch (err) {
+        console.error(JSON.stringify({ category: 'draft_preview_photo_failed', message: String(err.message).slice(0, 200) }));
+        sent = null;
+      }
+    }
+    if (!sent) {
+      sent = await telegram.sendMessage(env, draft.telegram_chat_id, previewText, { replyMarkup: previewKb });
+    }
 
     // Step 4: processing -> awaiting_review, only after the preview went out.
     const reviewed = await transitionDraft(db, draftId, ['processing'], 'awaiting_review', {
@@ -323,6 +418,7 @@ export async function processDraft(env, draftId, meta = {}) {
       previewMessageId: sent?.message_id ?? null,
     });
     if (!reviewed.transitioned) return { ok: true, skipped: 'state_changed' };
+    await updateDraftProgress(env, draftId, { label: 'Ready for review', create: false });
     return { ok: true, status: 'awaiting_review' };
   } catch (err) {
     // Retryable failure: record it, count the attempt, and rethrow so the
@@ -334,6 +430,7 @@ export async function processDraft(env, draftId, meta = {}) {
       incrementAttempts: true,
     });
     await failTrackRow(db, draft.id, err.message);
+    await updateDraftProgress(env, draft.id, { label: 'Failed', create: false, reason: err.message });
     if (terminal) {
       await notifyOwner(env, draft.telegram_chat_id, TERMINAL_FAILURE_NOTICE);
       return { ok: true, failed: String(err.message).slice(0, 200) };

@@ -24,5 +24,5 @@ Quick checks:
 
 ```bash
 node --test tests/*.test.js        # frontend suites, from the repository root
-cd cloud/worker && npm test && npm run build
+cd cloud/worker && node --test tests/*.test.js && npm run build
 ```

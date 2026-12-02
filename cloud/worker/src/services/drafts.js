@@ -14,6 +14,32 @@ import { secondsToDisplay } from '../lib/ids.js';
 
 export const DRAFT_FIELDS = ['title', 'artist', 'album', 'year', 'genre'];
 
+/** Friendly labels for draft states, used in queue rows and previews. */
+export const DRAFT_STATUS_LABELS = {
+  received: 'Received',
+  downloading: 'Downloading',
+  processing: 'Processing metadata',
+  awaiting_review: 'Ready for review',
+  approved: 'Approved',
+  publishing: 'Publishing',
+  published: 'Published',
+  failed: 'Failed',
+  discarded: 'Discarded',
+};
+
+export function draftStatusLabel(status) {
+  return DRAFT_STATUS_LABELS[status] || String(status || 'unknown');
+}
+
+/**
+ * Sanitizes a stored failure reason for display: single line, no
+ * control characters, truncated. Never used to expose paths or tokens —
+ * stored reasons are already generic, and this keeps them that way.
+ */
+export function sanitizeFailureReason(reason) {
+  return String(reason || '').replace(/[\u0000-\u001F\u007F]+/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 120);
+}
+
 export const FIELD_LABELS = {
   title: 'Title',
   artist: 'Artist',
@@ -96,23 +122,36 @@ export function buildPreviewText(draft, { heading = 'Draft preview — awaiting 
     fieldLine('Genre', fields.genre),
     `Duration: ${Number.isInteger(meta.duration_seconds) ? secondsToDisplay(meta.duration_seconds) : 'unknown'}`,
     `File size: ${formatFileSize(meta.file_size_bytes)}`,
+    `Format: ${meta.ext ? String(meta.ext).toUpperCase() : meta.mime_type || 'unknown'}`,
     `Cover: ${meta.cover_present ? 'present' : 'absent'}`,
-    '',
-    footer,
+    `Status: ${draftStatusLabel(draft?.status)}`,
   ];
+  if (draft?.status === 'failed' && draft?.failure_reason) {
+    lines.push(`Failure: ${sanitizeFailureReason(draft.failure_reason)}`);
+  }
+  lines.push('', footer);
   return lines.join('\n');
 }
 
-export function previewKeyboard(draftId, { previewUrl = null } = {}) {
-  const rows = [
-    [{ text: 'Approve', callback_data: `sonora:${draftId}:approve` }],
-    [{ text: 'Edit metadata', callback_data: `sonora:${draftId}:edit_meta` }],
-    [{ text: 'Discard', callback_data: `sonora:${draftId}:discard` }],
-  ];
+export function previewKeyboard(draftId, { previewUrl = null, status = 'awaiting_review', backCallback = null } = {}) {
+  // A failed draft offers Retry/Discard only — Approve/Edit make no
+  // sense until the import succeeds. All other states use the review
+  // rows; callers pass the draft's real status.
+  const rows = status === 'failed'
+    ? [
+        [{ text: '🔄 Retry', callback_data: `sonora:${draftId}:retry` }],
+        [{ text: '🗑 Discard', callback_data: `sonora:${draftId}:discard` }],
+      ]
+    : [
+        [{ text: '✅ Publish', callback_data: `sonora:${draftId}:approve` }],
+        [{ text: '✏️ Edit metadata', callback_data: `sonora:${draftId}:edit_meta` }],
+        [{ text: '🗑 Discard', callback_data: `sonora:${draftId}:discard` }],
+      ];
   // Additive: an absolute signed preview URL lets the owner listen to
   // the stored draft audio before approving. Callers that cannot
   // produce an absolute URL pass none and the keyboard is unchanged.
   if (previewUrl) rows.push([{ text: 'Preview audio', url: previewUrl }]);
+  if (backCallback) rows.push([{ text: '◀️ Back', callback_data: backCallback }]);
   return { inline_keyboard: rows };
 }
 
@@ -125,7 +164,7 @@ export function fieldKeyboard(draftId) {
   };
 }
 
-const CALLBACK_ACTIONS = ['approve', 'edit_meta', 'discard', 'edit_field', 'cancel_edit', 'edit_track'];
+const CALLBACK_ACTIONS = ['approve', 'edit_meta', 'discard', 'edit_field', 'cancel_edit', 'edit_track', 'retry'];
 
 /**
  * Parses `sonora:{draft_id}:{action}` (plus `:field` for edit_field).

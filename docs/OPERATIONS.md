@@ -265,8 +265,16 @@ Flow: an owner sends an audio file in a private chat with the bot → a
 draft is created and processed (download → tags/duration → Workers AI
 metadata cleanup → Dropbox upload) → the owner receives one preview
 message with per-field provenance and Approve / Edit metadata / Discard
-buttons, plus a signed 1-hour preview link when one can be built. Approval
-is always explicit: only pressing Approve publishes the track
+buttons, plus a signed 1-hour preview link when one can be built. When a
+cover image is embedded, the preview arrives as a photo with the same
+text as its caption. During processing, one status message per draft is
+edited in place on state transitions (Received, Validating, Queued,
+Downloading, Processing metadata, Ready for review, Published, Failed);
+nothing claims an upload or a publish until it succeeded. The 📥 Add
+Music menu entry shows the import instructions (formats, 20 MB limit);
+sending audio works with or without opening it. The ⚙️ Settings menu
+entry shows true live configuration state (see ARCHITECTURE §4.3).
+Approval is always explicit: only pressing Approve publishes the track
 (`status='ready'`, visible in `/api/manifest.json`). Editing is a two-step
 reply flow (field keyboard, then a reply value; `/cancel` stops it).
 Discarding deletes the stored Dropbox objects. Failed drafts are retried
@@ -286,9 +294,37 @@ Telegram UI.
 ## 7. Dropbox OAuth app
 
 1. Create an app at <https://www.dropbox.com/developers/apps> — **Scoped access**,
-   Full Dropbox or App folder.
-2. Scopes: `files.content.write`, `files.content.read`, `files.metadata.read`,
-   `account_info.read`.
+   **Full Dropbox**. Full Dropbox is genuinely required: storage paths
+   are absolute root-relative (`/SONORA/audio/{id}/…`,
+   `/SONORA/covers/{id}/…`, shared across accounts, no path-root or
+   namespace handling anywhere), and an App Folder app would nest files
+   under `Apps/<app-name>/SONORA/…` where the Worker never looks. Access
+   type generally **cannot be changed after app creation** — if the app
+   for the production `DROPBOX_APP_KEY` is an App Folder app, a
+   Business-API app, or otherwise wrong, the owner needs a **new app**
+   (new key/secret, redirect URI registered on the new app, Worker
+   secrets rotated by the owner, redeploy, re-authorize). Tokens are
+   per-app; files under an old App Folder stay there. With zero connected
+   accounts and no uploads yet, no D1 data is stranded — confirm before
+   deleting the old app.
+2. Permissions tab — enable **only** these four scopes and disable
+   everything else, **especially every Team API permission**. The code
+   requests no `scope` parameter, so Dropbox grants exactly what is
+   enabled here; any enabled team scope makes Dropbox demand a
+   work-account sign-in ("Please sign in with a work account") and blocks
+   personal-account authorization. This was the production blocker:
+   `files.content.write`, `files.content.read`, `files.metadata.read`,
+   `account_info.read`. Team scopes that must be absent include
+   `team_data.member`, `team_data.team_space`,
+   `team_data.content.read/write`, `team_data.governance.*`,
+   `team_info.read`, `members.read/write`, `groups.read/write`,
+   `files.team_metadata.*`, and any other Team API permission; also no
+   `sharing.*`, `file_requests.*`, or `contacts.*`. After unchecking,
+   verify the saved list contains only the four scopes (the console
+   auto-selects companions for some team scopes). Save changes — they do
+   not affect already-issued tokens, so re-authorize afterwards via
+   Telegram `/dropbox` → Connect. No Dropbox Business subscription is
+   required.
 3. Redirect URI — register **exactly**:
    `<PUBLIC_WORKER_URL>/api/dropbox/callback`
    (that is, `PUBLIC_WORKER_URL` + `/api/dropbox/callback`, with nothing
@@ -323,7 +359,7 @@ pooling of quotas across accounts.
 
 | Stage | Default | Config |
 |---|---|---|
-| Metadata cleanup | Workers AI `@cf/qwen/qwen3.8-27b` | `METADATA_MODEL` (optional override; not set in `wrangler.jsonc`) |
+| Metadata cleanup | Workers AI `@cf/meta/llama-3.3-70b-instruct-fp8-fast` | `METADATA_MODEL` (optional override; not set in `wrangler.jsonc`) |
 
 Cleanup is the only AI stage. It cleans/normalizes all six metadata
 fields, validates each field independently, preserves Persian/Unicode,
@@ -334,6 +370,13 @@ invalid AI result keeps the deterministic values, records
 the published track carry title/artist/album/year/genre only (see
 ARCHITECTURE §9). Verify the model id in the Workers AI catalog before
 changing it, then check `workers_ai` in `/api/health`.
+
+Conservative budget, centralized in `src/services/ai.js`: one AI call
+per import, `max_tokens` 512, 20 s timeout, 500-character context cap,
+no audio bytes sent. Timeouts, rate limits, unavailable capacity, and
+daily quota exhaustion all fall back deterministically with no retries —
+quota/capacity failures must never burn job attempts. The free Workers
+AI Neurons allocation is finite; do not describe inference as unlimited.
 
 ## 9. Iranian network constraint (design-driving)
 
