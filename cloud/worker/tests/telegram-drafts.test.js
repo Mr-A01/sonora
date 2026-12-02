@@ -119,11 +119,11 @@ async function runQueue(env, body) {
  * Drives one DM audio file all the way to awaiting_review. The stub stays
  * active; the caller restores it. Returns env, store, stub, draft, body.
  */
-async function driveToReview({ bytes, updateOverrides = {}, queueOverrides = {} } = {}) {
+async function driveToReview({ bytes, updateOverrides = {}, queueOverrides = {}, telegramFailCaption = false } = {}) {
   const env = ownerEnv();
   await seedDropboxAccount(env.DB);
   const store = new Map();
-  const stub = stubExternal({ telegramBytes: bytes, dropboxStore: store });
+  const stub = stubExternal({ telegramBytes: bytes, dropboxStore: store, telegramFailCaption });
   const res = await worker.fetch(webhookRequest(dmAudioUpdate(updateOverrides)), env);
   const body = await res.json();
   assert.equal(res.status, 200);
@@ -532,14 +532,14 @@ test('callback with a wrong webhook secret is rejected before any handling', asy
   }
 });
 
-test('approve publishes a ready track visible in the manifest, idempotently', async () => {
+test('approve publishes a ready track and replaces its text preview with one confirmation', async () => {
   const { env, stub, draft } = await driveToReview({
-    bytes: makeMp3({ seconds: 200, id3: { title: 'Night Signal', artist: 'Aurora', cover: makeJpeg() } }),
+    bytes: makeMp3({ seconds: 200, id3: { title: 'Night Signal', artist: 'Aurora' } }),
   });
   try {
     const draftId = draft.id;
     const res = await worker.fetch(
-      webhookRequest(callbackUpdate({ updateId: 100, data: `sonora:${draftId}:approve`, hasPhoto: true })),
+      webhookRequest(callbackUpdate({ updateId: 100, data: `sonora:${draftId}:approve` })),
       env
     );
     assert.equal(res.status, 200);
@@ -552,23 +552,73 @@ test('approve publishes a ready track visible in the manifest, idempotently', as
     assert.equal(manifest.tracks[0].id, draftId);
     assert.equal(manifest.tracks[0].title, 'Night Signal');
 
-    const firstDelete = sentMessages(stub, '/deleteMessage');
-    assert.equal(firstDelete.length, 1, 'the photo preview is deleted after publish');
-    assert.equal(firstDelete[0].body.chat_id, OWNER);
-    assert.equal(firstDelete[0].body.message_id, 4242);
-    const confirmations = botTexts(stub, '/sendMessage').filter((t) => t === '✅ Published successfully.');
-    assert.equal(confirmations.length, 1, 'only one short success message is sent after a confirmed publish');
-    assert.equal(sentMessages(stub, '/editMessageText').filter((r) => r.body.text?.includes('Status: Published')).length, 0);
+    const confirmations = sentMessages(stub, '/editMessageText').filter((r) => r.body?.text === '✅ Published successfully.');
+    assert.equal(confirmations.length, 1);
+    assert.deepEqual(confirmations[0].body.reply_markup, { inline_keyboard: [] });
+    assert.equal(botTexts(stub, '/sendMessage').filter((t) => t === '✅ Published successfully.').length, 0);
+    assert.equal(sentMessages(stub, '/deleteMessage').length, 0);
 
-    // Double-tap: a second approval answers "already done" and changes nothing.
-    await worker.fetch(webhookRequest(callbackUpdate({ updateId: 101, data: `sonora:${draftId}:approve`, hasPhoto: true })), env);
+    await worker.fetch(webhookRequest(callbackUpdate({ updateId: 101, data: `sonora:${draftId}:approve` })), env);
     const answers = sentMessages(stub, '/answerCallbackQuery').map((r) => r.body.text);
     assert.ok(answers.includes('Already published.'));
-    assert.equal(sentMessages(stub, '/deleteMessage').length, 2, 'a stale repeated callback also closes the old preview');
-    assert.equal(botTexts(stub, '/sendMessage').filter((t) => t === '✅ Published successfully.').length, 1, 'a repeated callback does not send duplicate success notices');
+    assert.equal(
+      sentMessages(stub, '/editMessageText').filter((r) => r.body?.text === '✅ Published successfully.').length,
+      2
+    );
+    assert.equal(botTexts(stub, '/sendMessage').filter((t) => t === '✅ Published successfully.').length, 0);
     assert.equal((await env.DB.prepare("SELECT COUNT(*) AS n FROM tracks WHERE status='ready'").first()).n, 1);
     const manifest2 = await (await worker.fetch(new Request('https://sonora.test/api/manifest.json'), env)).json();
     assert.equal(manifest2.tracks.length, 1);
+  } finally {
+    stub.restore();
+  }
+});
+
+test('approve replaces a photo preview caption with the short success confirmation', async () => {
+  const { env, stub, draft } = await driveToReview({
+    bytes: makeMp3({ seconds: 200, id3: { title: 'Night Signal', artist: 'Aurora', cover: makeJpeg() } }),
+  });
+  try {
+    const draftId = draft.id;
+    await worker.fetch(
+      webhookRequest(callbackUpdate({ updateId: 102, data: `sonora:${draftId}:approve`, hasPhoto: true })),
+      env
+    );
+    assert.equal((await getDraft(env.DB, draftId)).status, 'published');
+    const edits = sentMessages(stub, '/editMessageCaption');
+    assert.equal(edits.length, 1);
+    assert.equal(edits[0].body.caption, '✅ Published successfully.');
+    assert.deepEqual(edits[0].body.reply_markup, { inline_keyboard: [] });
+    assert.equal(botTexts(stub, '/sendMessage').filter((t) => t === '✅ Published successfully.').length, 0);
+    assert.equal(sentMessages(stub, '/deleteMessage').length, 0);
+
+    await worker.fetch(
+      webhookRequest(callbackUpdate({ updateId: 103, data: `sonora:${draftId}:approve`, hasPhoto: true })),
+      env
+    );
+    assert.equal(sentMessages(stub, '/editMessageCaption').length, 2);
+    assert.equal(botTexts(stub, '/sendMessage').filter((t) => t === '✅ Published successfully.').length, 0);
+  } finally {
+    stub.restore();
+  }
+});
+
+test('a failed photo-caption edit keeps the preview, removes its buttons, and sends one success notice', async () => {
+  const { env, stub, draft } = await driveToReview({
+    bytes: makeMp3({ seconds: 200, id3: { title: 'Night Signal', artist: 'Aurora', cover: makeJpeg() } }),
+    telegramFailCaption: true,
+  });
+  try {
+    const draftId = draft.id;
+    await worker.fetch(
+      webhookRequest(callbackUpdate({ updateId: 104, data: `sonora:${draftId}:approve`, hasPhoto: true })),
+      env
+    );
+    assert.equal((await getDraft(env.DB, draftId)).status, 'published');
+    assert.equal(sentMessages(stub, '/editMessageCaption').length, 1);
+    assert.equal(sentMessages(stub, '/editMessageReplyMarkup').length, 1);
+    assert.equal(sentMessages(stub, '/deleteMessage').length, 0);
+    assert.equal(botTexts(stub, '/sendMessage').filter((t) => t === '✅ Published successfully.').length, 1);
   } finally {
     stub.restore();
   }

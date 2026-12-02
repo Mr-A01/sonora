@@ -102,6 +102,7 @@ function jsonResponse(value, status = 200) {
 export function stubExternal({
   telegramBytes = null,
   telegramFailDownload = false,
+  telegramFailCaption = false,
   dropboxStore = new Map(),
   failDropboxUpload = false,
   failDropboxDelete = false,
@@ -181,6 +182,9 @@ export function stubExternal({
       return jsonResponse({ ok: true, result: true });
     }
     if (u.includes('/editMessageCaption')) {
+      if (telegramFailCaption) {
+        return jsonResponse({ ok: false, description: 'caption edit failed' }, 400);
+      }
       return jsonResponse({ ok: true, result: { message_id: parsedBody?.message_id ?? 4242 } });
     }
     if (u.includes('/sendMessage') || u.includes('/editMessageText')) {
