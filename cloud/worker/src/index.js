@@ -17,13 +17,18 @@ export default {
     const path = url.pathname;
     const method = request.method;
 
+    // Public read endpoints only: the Tauri desktop webview is an opaque
+    // origin (see corsHeaders), so null-origin handling is opted in here
+    // and nowhere else.
+    const allowOpaqueOrigin = path === '/api/manifest.json' || path.startsWith('/api/media/');
+
     if (method === 'OPTIONS') {
-      return new Response(null, { status: 204, headers: corsHeaders(request, env) });
+      return new Response(null, { status: 204, headers: corsHeaders(request, env, { allowOpaqueOrigin }) });
     }
 
-    const withCors = (response) => {
+    const withCors = (response, opts) => {
       const headers = new Headers(response.headers);
-      for (const [k, v] of Object.entries(corsHeaders(request, env))) headers.set(k, v);
+      for (const [k, v] of Object.entries(corsHeaders(request, env, opts))) headers.set(k, v);
       return new Response(response.body, { status: response.status, headers });
     };
 
@@ -33,12 +38,12 @@ export default {
       }
 
       if (path === '/api/manifest.json' && method === 'GET') {
-        return withCors(await getManifest(env));
+        return withCors(await getManifest(env), { allowOpaqueOrigin: true });
       }
 
       const mediaMatch = path.match(/^\/api\/media\/([A-Za-z0-9-]+)(?:\/(cover))?$/);
       if (mediaMatch && (method === 'GET' || method === 'HEAD')) {
-        return withCors(await serveMedia(request, env, mediaMatch[1], mediaMatch[2] ? 'cover' : 'audio'));
+        return withCors(await serveMedia(request, env, mediaMatch[1], mediaMatch[2] ? 'cover' : 'audio'), { allowOpaqueOrigin: true });
       }
 
       // Signed draft preview: HMAC-verified, 1-hour links for the owning
