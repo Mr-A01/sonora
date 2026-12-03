@@ -53,7 +53,14 @@ ordered by `ready_at DESC, id DESC`, capped at 2000 rows. `file` and
 `cover` are URLs to the Worker media endpoints
 (`<PUBLIC_WORKER_URL>/api/media/<trackId>` and `.../cover`), never
 storage URLs. Requests get CORS headers only when the `Origin` is in
-`ALLOWED_ORIGINS`.
+`ALLOWED_ORIGINS`. Exception, scoped to the public read endpoints only:
+the Tauri desktop webview (Linux/WebKitGTK) is an opaque origin, so its
+requests arrive with `Origin: null`; `/api/manifest.json` and
+`/api/media/*` answer those with `Access-Control-Allow-Origin: null`, no
+credentials, and read-only methods. The literal `tauri://localhost`
+origin is allowlisted in `ALLOWED_ORIGINS` for engines that send it.
+The webhook, signed-preview, health, and OAuth routes never get
+null-origin headers.
 
 Audio and covers are served by `GET|HEAD /api/media/<trackId>` (audio) and
 `/api/media/<trackId>/cover` from Dropbox, resolved through D1
@@ -83,7 +90,8 @@ unknown paths answer `404`, and the Worker declares no assets binding.
 | `GET` | `/api/dropbox/callback` | Dropbox OAuth callback only. Minimal plain-text response, no UI. See §10. |
 
 `OPTIONS` requests are answered with `204` and the CORS headers for the
-request origin when allowlisted. The webhook and OAuth callback do not get
+request origin when allowlisted (or, on the public read endpoints only,
+for an opaque `null` origin). The webhook and OAuth callback do not get
 CORS headers. All failures use the `{ "error": { "code", "message" } }`
 shape, except the OAuth callback, which answers plain text.
 
