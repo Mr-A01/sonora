@@ -82,7 +82,7 @@ Never edit an applied migration. Add `0006_*.sql` (or the next free number).
 | Var | Default in repo | Meaning |
 |---|---|---|
 | `PUBLIC_WORKER_URL` | deployed Worker origin | Deployed Worker origin, no trailing slash. Used for webhook registration, the Dropbox redirect URI, and as the origin prefix for manifest `file`/`cover` URLs. |
-| `ALLOWED_ORIGINS` | `https://mhdlabs.github.io` | Comma-separated exact origins allowed CORS headers on public GET routes. |
+| `ALLOWED_ORIGINS` | `https://mhdlabs.github.io,https://mr-a01.github.io,tauri://localhost` | Comma-separated exact origins allowed CORS headers on public routes. The desktop webview's opaque `Origin: null` is handled separately in code, scoped to the public read endpoints only (see §15.2). |
 | `METADATA_MODEL` | *(not set)* | Optional Workers AI model override for metadata cleanup. When unset, the default in `src/services/ai.js` is used. |
 
 No other variables exist. In particular there is no variable for any other
