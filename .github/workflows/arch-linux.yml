@@ -9,8 +9,8 @@
 # build runs inside an archlinux/archlinux container (Docker on the
 # runner), because an Ubuntu runner cannot build a native Arch package.
 # The container installs the Arch build/runtime dependencies, builds the
-# Tauri `pacman` bundle (a .tar.gz holding a generated PKGBUILD +
-# .SRCINFO + data/ tree — NOT a ready package), runs `makepkg` as a
+# Tauri `pacman` bundle (a .tar.gz with only the data/ tree, plus sibling
+# PKGBUILD + .SRCINFO — NOT a ready package), runs `makepkg` as a
 # non-root `builder` user to produce the .pkg.tar.zst, then installs it
 # with pacman, validates metadata/file list/linkage/desktop entry/
 # GStreamer elements, runs a launch smoke test under Xvfb, and removes
@@ -93,7 +93,7 @@ jobs:
           pacman -U --noconfirm "$PKG"
           pacman -Ql sonora-bin | tee /tmp/filelist.txt
           grep -q '/usr/bin/sonora$' /tmp/filelist.txt
-          grep -q '/usr/share/applications/sonora.desktop$' /tmp/filelist.txt
+          grep -q '/usr/share/applications/SONORA.desktop$' /tmp/filelist.txt
           grep -q 'gstreamer-1.0/libgsttauriasset.so$' /tmp/filelist.txt
           grep -q 'hicolor/512x512/apps/sonora.png$' /tmp/filelist.txt
           grep -q 'hicolor/32x32/apps/sonora.png$' /tmp/filelist.txt
@@ -103,7 +103,7 @@ jobs:
           ldd /usr/bin/sonora | tee /tmp/ldd.txt
           if grep -q 'not found' /tmp/ldd.txt; then echo 'MISSING LINKED LIBRARIES'; exit 1; fi
           grep -q 'libwebkit2gtk-4.1' /tmp/ldd.txt
-          desktop-file-validate /usr/share/applications/sonora.desktop
+          desktop-file-validate /usr/share/applications/SONORA.desktop
           echo '--- namcap (advisory only) ---'
           namcap "$PKG" || true
           echo '--- GStreamer elements (host plugins) ---'
@@ -141,18 +141,25 @@ jobs:
           cd src-tauri
           cargo tauri build
           cd /work
-          ARCHIVE=$(echo src-tauri/target/release/bundle/pacman/*.tar.gz)
+          # The bundler writes the .tar.gz (data/ tree only) plus sibling
+          # PKGBUILD + .SRCINFO files beside it — the archive does NOT
+          # contain the PKGBUILD. makepkg extracts the archive itself
+          # into srcdir, so never pre-extract it here. Paths below are
+          # absolute: the script changes directory before makepkg runs.
+          ARCHIVE=$(echo /work/src-tauri/target/release/bundle/pacman/*.tar.gz)
           echo "pacman archive: $ARCHIVE"
           [ -f "$ARCHIVE" ]
-          ls -l src-tauri/target/release/bundle/pacman/
+          BUNDLE_DIR=$(dirname "$ARCHIVE")
+          ls -l "$BUNDLE_DIR/"
+          [ -f "$BUNDLE_DIR/PKGBUILD" ]
+          [ -f "$BUNDLE_DIR/.SRCINFO" ]
           rm -rf /tmp/sonora-pkgbuild
           mkdir -p /tmp/sonora-pkgbuild
-          cp "$ARCHIVE" /tmp/sonora-pkgbuild/
+          cp "$ARCHIVE" "$BUNDLE_DIR/PKGBUILD" "$BUNDLE_DIR/.SRCINFO" /tmp/sonora-pkgbuild/
           cd /tmp/sonora-pkgbuild
-          tar -xzf "$(basename "$ARCHIVE")"
           ls -l
           cat PKGBUILD
-          [ -f .SRCINFO ] && cat .SRCINFO
+          cat .SRCINFO
           makepkg --noconfirm
           ls -l ./*.pkg.tar.zst
           mkdir -p /work/dist
