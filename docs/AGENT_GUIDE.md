@@ -15,7 +15,7 @@ One product with two halves in one Git repository:
 | Public player | Static HTML/CSS/vanilla JS music player. No build step. | `index.html`, `css/`, `js/`, `audio/` |
 | Audio Studio | Unified Web Audio DSP engine + pure DSP helpers | `js/eq.js`, `js/dsp.js`, `css/eq.css`, `tests/` |
 | PWA | Manifest, icons, app-shell service worker | `manifest.webmanifest`, `sw.js`, `icons/` |
-| Desktop | Tauri 2 scaffolding (unbuilt; see OPERATIONS) | `src-tauri/`, `scripts/stage-desktop.mjs` |
+| Desktop | Tauri 2 Linux shell (CI-built native Arch package; see OPERATIONS) | `src-tauri/`, `scripts/stage-desktop.mjs` |
 | Cloud backend | Cloudflare Worker that ingests audio from owner Telegram DMs, stores it in Dropbox, cleans metadata with Workers AI, and publishes a catalog. | `cloud/worker/` |
 | Telegram management | The only management interface: persistent menu, commands, draft review, Dropbox connect/verify/disconnect, status and error reports. | Telegram bot (see `cloud/worker/src/routes/telegram.js`) |
 | Technical docs | The only project documentation directory. | `docs/` |
@@ -63,7 +63,7 @@ catalog therefore stays empty. This behaviour is preserved, not changed.
 ├── icons/                  PWA/desktop icons (generated PNGs)
 ├── tests/                  frontend node:test suites (DSP + wiring + manifest
 │                           contract + service worker)
-├── src-tauri/              Tauri 2 scaffolding (desktop shell, unbuilt)
+├── src-tauri/              Tauri 2 shell (desktop app, Linux; native Arch package)
 ├── scripts/stage-desktop.mjs  copies only player files into desktop/dist
 ├── audio/manifest.json     static fallback catalog (starts empty)
 ├── cloud/worker/

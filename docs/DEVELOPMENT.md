@@ -123,16 +123,19 @@ Coverage by file:
 `npm run build` proves the Worker bundles. It does not deploy and does not need
 credentials.
 
-## Desktop (Tauri 2 scaffolding, unbuilt)
+## Desktop (Tauri 2, Linux shell, native Arch package)
 
 ```bash
 node scripts/stage-desktop.mjs   # copies only player files to desktop/dist (generated)
 ```
 
-Desktop build/run needs a Rust toolchain and system WebKitGTK — see
-`OPERATIONS.md` §15. It was not run in this environment and no AppImage
-is claimed. Do not edit `desktop/dist` by hand; it is generated and
-git-ignored.
+The shell is complete (`src-tauri/`, version `0.1.1`); Linux CI builds
+a native Arch package (Tauri `pacman` target + `makepkg`) — see
+`OPERATIONS.md` §15. A local build needs a Rust toolchain and system
+WebKitGTK. Do not edit `desktop/dist` by hand; it is generated and
+git-ignored. Note the open verification item in OPERATIONS §15.2: the
+online catalog is expected to load through the deployed CORS exception,
+but it has not yet been verified inside a real desktop build.
 
 ## Local Worker runtime (optional)
 

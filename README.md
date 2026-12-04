@@ -28,9 +28,10 @@ stored in Dropbox and published as a live catalog for the player.
 - **PWA** — installable app shell with offline support for the player
   UI (catalog and media still need a connection). See
   [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) §13.5.
-- **Desktop** — Tauri 2 Linux scaffolding in `src-tauri/` (AppImage
-  target). Not built in this environment; see
-  [`docs/OPERATIONS.md`](docs/OPERATIONS.md) §15.
+- **Desktop** — Tauri 2 Linux shell in `src-tauri/` (native Arch package
+  `sonora-bin`, built by CI). See [`docs/OPERATIONS.md`](docs/OPERATIONS.md)
+  §15; the Worker CORS exception for the desktop origin is deployed,
+  desktop-app verification on Arch is still pending.
 - **Production catalog** — the player reads only the configured Cloudflare
   Worker `GET /api/manifest.json`. There is no bundled catalog or demo-audio
   fallback; only published, ready tracks appear.
@@ -80,6 +81,27 @@ npm run dev
 Management happens only in the owner's private Telegram chat with the bot.
 Deploying the Worker, connecting Dropbox, and registering the webhook are
 covered in [`docs/OPERATIONS.md`](docs/OPERATIONS.md) §5–§7.
+
+## 🖥️ Desktop — Arch Linux (native package)
+
+```bash
+# install (from the GitHub Release asset)
+sudo pacman -U ./sonora-bin-0.1.1-1-x86_64.pkg.tar.zst
+
+# run (also in the desktop menu as SONORA)
+sonora
+
+# uninstall
+sudo pacman -Rns sonora-bin
+```
+
+The package uses the host GTK 3, WebKitGTK 4.1, and GStreamer
+libraries and plugins — no bundled runtime. Runtime dependencies are
+declared in the package (`webkit2gtk-4.1`, `gtk3`, `gstreamer`,
+`gst-plugins-base`, `gst-plugins-good`, `gst-plugins-bad`,
+`gst-libav`, `glib2`). Build and validation details:
+[`docs/OPERATIONS.md`](docs/OPERATIONS.md) §15. There is no AUR
+package; install from the release asset.
 
 ## 🧪 Tests
 
