@@ -22,9 +22,10 @@ Cloudflare. مدیریت کاتالوگ فقط از چت خصوصی مالک ب�
 - **PWA** — پوستهٔ برنامه قابل نصب با پشتیبانی آفلاین برای رابط
   پخش‌کننده (کاتالوگ و رسانه همچنان به اتصال نیاز دارند). جزئیات در
   [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) بخش ۱۳٫۵.
-- **دسکتاپ** — اسکلت Tauri 2 برای لینوکس در `src-tauri/` (هدف AppImage).
-  در این محیط ساخته نشده است؛ جزئیات در
-  [`docs/OPERATIONS.md`](docs/OPERATIONS.md) بخش ۱۵.
+- **دسکتاپ** — پوستهٔ Tauri 2 برای لینوکس در `src-tauri/` (بستهٔ بومی آرچ `sonora-bin`،
+  ساخته‌شده با CI). استثنای CORS برای مبدأ دسکتاپ روی Worker مستقر شده
+  است؛ بررسی درون خود برنامهٔ دسکتاپ روی آرچ هنوز انجام نشده است.
+  جزئیات در [`docs/OPERATIONS.md`](docs/OPERATIONS.md) بخش ۱۵.
 - **کاتالوگ پروداکشن** — پخش‌کننده فقط از Worker کلادفلر و مسیر
   `GET /api/manifest.json` می‌خواند. هیچ Manifest ثابت یا فایل صوتی دمو
   به‌عنوان جایگزین وجود ندارد؛ فقط آهنگ‌های منتشرشده نمایش داده می‌شوند.
@@ -76,6 +77,27 @@ npm run dev
 مدیریت فقط در چت خصوصی مالک با ربات تلگرام انجام می‌شود. استقرار
 Worker، اتصال Dropbox و ثبت وبهوک در
 [`docs/OPERATIONS.md`](docs/OPERATIONS.md) بخش‌های ۵ تا ۷ آمده است.
+
+## 🖥️ دسکتاپ — آرچ لینوکس (بستهٔ بومی)
+
+```bash
+# نصب (از فایل ضمیمه‌شده در GitHub Release)
+sudo pacman -U ./sonora-bin-0.1.1-1-x86_64.pkg.tar.zst
+
+# اجرا (در منوی دسکتاپ هم با نام SONORA هست)
+sonora
+
+# حذف
+sudo pacman -Rns sonora-bin
+```
+
+این بسته از کتابخانه‌ها و افزونه‌های GTK 3، WebKitGTK 4.1 و GStreamer
+میزبان استفاده می‌کند و هیچ runtimeای را bundle نمی‌کند. وابستگی‌های
+زمان اجرا در خود بسته اعلام شده‌اند (`webkit2gtk-4.1`، `gtk3`،
+`gstreamer`، `gst-plugins-base`، `gst-plugins-good`، `gst-plugins-bad`،
+`gst-libav`، `glib2`). جزئیات build و اعتبارسنجی:
+[`docs/OPERATIONS.md`](docs/OPERATIONS.md) بخش ۱۵. بسته‌ای در AUR
+وجود ندارد؛ از فایل ضمیمه‌شده در Release نصب کنید.
 
 ## 🧪 تست‌ها
 

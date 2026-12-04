@@ -27,15 +27,35 @@
     "active": true,
     "category": "Music",
     "icon": [
-      "../icons/icon-512.png"
+      "../icons/icon-512.png",
+      "../icons/icon-192.png",
+      "../icons/icon-32.png"
     ],
+    "license": "MIT",
+    "linux": {
+      "pacman": {
+        "depends": [
+          "glib2",
+          "gstreamer",
+          "gst-libav",
+          "gst-plugins-bad",
+          "gst-plugins-base",
+          "gst-plugins-good",
+          "gtk3",
+          "webkit2gtk-4.1"
+        ],
+        "maintainer": "MHDLabs",
+        "pkgname": "sonora-bin",
+        "pkgrel": "1"
+      }
+    },
     "longDescription": "SONORA desktop player: the static web player in a Tauri 2 shell, with the Audio Studio DSP engine and local-file playback.",
     "shortDescription": "SONORA \u2014 Listen deeper.",
     "targets": [
-      "appimage"
+      "pacman"
     ]
   },
   "identifier": "com.mhdlabs.sonora",
   "productName": "SONORA",
-  "version": "0.1.0"
+  "version": "0.1.1"
 }

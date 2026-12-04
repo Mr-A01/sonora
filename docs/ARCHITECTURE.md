@@ -773,17 +773,27 @@ manual-only (`workflow_dispatch`), so two independent
 concurrency group. `.nojekyll` already exists in the repo, and
 the static upload of `.` matches the current static site.
 
-### 13.6 Desktop (Tauri 2, scaffolding only)
+### 13.6 Desktop (Tauri 2, Linux shell, native Arch package)
 
 `src-tauri/` holds a minimal Tauri 2 shell: `Cargo.toml`, `src/main.rs`,
 `build.rs`, `tauri.conf.json` (`frontendDist` → generated `desktop/dist`,
-AppImage target only, CSP allowing the player's CDN fonts/images and
-`blob:` media), and an empty `capabilities/default.json` (no fs/shell
-plugins). `scripts/stage-desktop.mjs` (Node, no bundler) copies only
+`pacman` target only, CSP allowing the player's CDN fonts/images,
+`https:` manifest/media fetches and `blob:` media), and an empty
+`capabilities/default.json` (no fs/shell plugins).
+`scripts/stage-desktop.mjs` (Node, no bundler) copies only
 `index.html`, `css/`, `js/`, `icons/`, `manifest.webmanifest` and
-`sw.js` into `desktop/dist`; the web root
-remains the single source of truth. No AppImage was built in this
-change (no Rust toolchain in the environment); see OPERATIONS §15.
+`sw.js` (15 files) into `desktop/dist`; the web root remains the single
+source of truth. Version `0.1.1`. The Tauri CLI is pinned to `2.13.0`
+(the first release with the `pacman` bundle target); CI builds the
+native Arch package in a real Arch Linux container and runs `makepkg`
+(`.github/workflows/arch-linux.yml`). The package is named
+`sonora-bin`, links against the host GTK/WebKitGTK/GStreamer
+libraries, and declares the host runtime dependencies (including the
+GStreamer plugin packages WebKitGTK leaves optional). The online
+catalog works in the desktop app through the scoped opaque-origin CORS
+exception in §2 (deployed); the desktop `Origin` header itself and
+catalog loading inside a real desktop build are still unverified. See
+OPERATIONS §15.
 
 ### 13.7 Licensing assessment (Aurora / MusicBazi)
 
