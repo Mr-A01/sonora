@@ -580,9 +580,13 @@ resolve normally. No AppImage-specific workaround is maintained.
   Tauri CLI 2.13) and the Tauri CLI pinned to the first release whose
   pinned tauri-bundler (2.11.0) ships the `pacman` target:
   `cargo install tauri-cli --version "=2.13.0"`.
-  `src-tauri/Cargo.toml` pins the `tauri` and `tauri-build` crates to
-  `=2.13.0` for the same reason; there is no `Cargo.lock` in the
-  repository, so the pins keep the CI build deterministic.
+  `src-tauri/Cargo.toml` pins the crates exactly (`tauri` to `=2.13.0`,
+  `tauri-build` to `=2.8.0`) for the same reason; there is no
+  `Cargo.lock` in the repository, so the pins keep the CI build
+  deterministic. The CLI version number is not the framework crate
+  version: `tauri-build` has no 2.13.0 release (2.8.0 is the latest
+  2.x, and the version `tauri` 2.13.0 itself requires via `^2.8.0`),
+  so the two crates pin to different versions.
 - Node.js (for the staging script and frontend tests only; no
   frontend bundler).
 - Arch Linux system packages for Tauri 2 / WebKitGTK 4.1 (Arch does

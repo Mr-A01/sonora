@@ -100,10 +100,14 @@ test('tauri shell config agrees with the staging output and grants no plugins', 
   // Tauri CLI 2.13.0 is the first CLI release whose pinned tauri-bundler
   // (2.11.0) ships the pacman bundle target: bundler 2.10.0 (pinned by
   // CLI 2.12.0) has no pacman bundler, and the PKGBUILD/.SRCINFO are
-  // generated from bundle.linux.pacman. Pin it exactly until a Cargo.lock
-  // is adopted, so CI builds stay deterministic.
+  // generated from bundle.linux.pacman. Pin both crates exactly until a
+  // Cargo.lock is adopted, so CI builds stay deterministic. NOTE: the CLI
+  // version is not the framework crate version — there is no tauri-build
+  // 2.13.0 (2.8.0 is the latest 2.x, and the version tauri 2.13.0 itself
+  // requires via ^2.8.0), so tauri-build pins to =2.8.0 while tauri pins
+  // to =2.13.0.
   assert.match(cargo, /tauri = \{ version = "=2\.13\.0"/);
-  assert.match(cargo, /tauri-build = \{ version = "=2\.13\.0"/);
+  assert.match(cargo, /tauri-build = \{ version = "=2\.8\.0"/);
   assert.doesNotMatch(cargo, /tauri-plugin/);
   const caps = JSON.parse(
     readFileSync(join(root, 'src-tauri', 'capabilities', 'default.json'), 'utf8'),
