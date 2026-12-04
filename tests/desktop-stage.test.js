@@ -76,15 +76,19 @@ test('tauri shell config agrees with the staging output and grants no plugins', 
   }
   // Native Arch packaging: the pacman target must declare the package name
   // and the host runtime dependencies (no bundled GTK/WebKitGTK/GStreamer).
-  assert.equal(conf.bundle.pacman.pkgname, 'sonora-bin');
-  assert.equal(conf.bundle.pacman.pkgrel, '1');
-  assert.ok(conf.bundle.pacman.depends.includes('webkit2gtk-4.1'), 'webkit2gtk runtime dep declared');
-  assert.ok(conf.bundle.pacman.depends.includes('gtk3'), 'gtk3 runtime dep declared');
-  assert.ok(conf.bundle.pacman.depends.includes('gstreamer'), 'gstreamer runtime dep declared');
-  assert.ok(conf.bundle.pacman.depends.includes('gst-plugins-base'), 'gstreamer base plugins dep declared');
-  assert.ok(conf.bundle.pacman.depends.includes('gst-plugins-good'), 'gstreamer good plugins dep declared');
-  assert.ok(conf.bundle.pacman.depends.includes('gst-plugins-bad'), 'gstreamer bad plugins dep declared');
-  assert.ok(conf.bundle.pacman.depends.includes('gst-libav'), 'ffmpeg decoder dep declared');
+  // The pacman settings live under bundle.linux.pacman (PacmanConfig in
+  // tauri-utils); a top-level bundle.pacman key is rejected by the config
+  // parser (deny_unknown_fields), which failed CI run #1 outright.
+  assert.ok(!('pacman' in conf.bundle), 'no top-level bundle.pacman key: it belongs under bundle.linux');
+  assert.equal(conf.bundle.linux.pacman.pkgname, 'sonora-bin');
+  assert.equal(conf.bundle.linux.pacman.pkgrel, '1');
+  assert.ok(conf.bundle.linux.pacman.depends.includes('webkit2gtk-4.1'), 'webkit2gtk runtime dep declared');
+  assert.ok(conf.bundle.linux.pacman.depends.includes('gtk3'), 'gtk3 runtime dep declared');
+  assert.ok(conf.bundle.linux.pacman.depends.includes('gstreamer'), 'gstreamer runtime dep declared');
+  assert.ok(conf.bundle.linux.pacman.depends.includes('gst-plugins-base'), 'gstreamer base plugins dep declared');
+  assert.ok(conf.bundle.linux.pacman.depends.includes('gst-plugins-good'), 'gstreamer good plugins dep declared');
+  assert.ok(conf.bundle.linux.pacman.depends.includes('gst-plugins-bad'), 'gstreamer bad plugins dep declared');
+  assert.ok(conf.bundle.linux.pacman.depends.includes('gst-libav'), 'ffmpeg decoder dep declared');
   // CSP must permit the real behavior: Worker manifest/media fetches and
   // blob/object-URL local playback, plus the CDN fonts the player uses.
   assert.match(conf.app.security.csp, /connect-src 'self' https:/);
@@ -93,9 +97,11 @@ test('tauri shell config agrees with the staging output and grants no plugins', 
   const cargo = readFileSync(join(root, 'src-tauri', 'Cargo.toml'), 'utf8');
   assert.match(cargo, /name = "sonora"/);
   assert.match(cargo, /version = "0\.1\.1"/);
-  // Tauri 2.13.0 is the first release with the pacman bundle target (and the
-  // runtime wiring for its asset:// GStreamer plugin); pin it exactly until
-  // a Cargo.lock is adopted, so CI builds stay deterministic.
+  // Tauri CLI 2.13.0 is the first CLI release whose pinned tauri-bundler
+  // (2.11.0) ships the pacman bundle target: bundler 2.10.0 (pinned by
+  // CLI 2.12.0) has no pacman bundler, and the PKGBUILD/.SRCINFO are
+  // generated from bundle.linux.pacman. Pin it exactly until a Cargo.lock
+  // is adopted, so CI builds stay deterministic.
   assert.match(cargo, /tauri = \{ version = "=2\.13\.0"/);
   assert.match(cargo, /tauri-build = \{ version = "=2\.13\.0"/);
   assert.doesNotMatch(cargo, /tauri-plugin/);

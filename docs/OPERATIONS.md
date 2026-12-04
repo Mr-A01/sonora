@@ -577,8 +577,8 @@ resolve normally. No AppImage-specific workaround is maintained.
 ### 15.3 Prerequisites (build machine)
 
 - Rust toolchain (stable, version 1.92 or newer — the minimum for
-  Tauri CLI 2.13) and the Tauri CLI pinned to the release that
-  introduced the `pacman` target:
+  Tauri CLI 2.13) and the Tauri CLI pinned to the first release whose
+  pinned tauri-bundler (2.11.0) ships the `pacman` target:
   `cargo install tauri-cli --version "=2.13.0"`.
   `src-tauri/Cargo.toml` pins the `tauri` and `tauri-build` crates to
   `=2.13.0` for the same reason; there is no `Cargo.lock` in the
@@ -650,9 +650,14 @@ must bundle its local assets.
 
 ### 15.5 Runtime dependencies (declared in the package)
 
-`src-tauri/tauri.conf.json` (`bundle.pacman.depends`) declares exactly:
+`src-tauri/tauri.conf.json` (`bundle.linux.pacman.depends`) declares exactly:
 `glib2`, `gstreamer`, `gst-libav`, `gst-plugins-bad`,
 `gst-plugins-base`, `gst-plugins-good`, `gtk3`, `webkit2gtk-4.1`.
+The bundler writes these verbatim into the generated PKGBUILD's
+`depends` array (and `.SRCINFO`); no post-processing of the generated
+PKGBUILD is applied. A top-level `bundle.pacman` key is invalid — the
+config parser rejects it — so the settings must stay under
+`bundle.linux.pacman`.
 Rationale: `gtk3` + `webkit2gtk-4.1` are the WebKitGTK shell;
 `gstreamer` + `gst-plugins-base` provide `decodebin` and the core
 audio elements; `gst-plugins-good` provides FLAC/WAV demuxing and
