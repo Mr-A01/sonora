@@ -1,0 +1,218 @@
+# SONORA Arch Linux (native package) — Tauri 2 + WebKitGTK.
+#
+# Linux only, Arch Linux only. No production secrets are used anywhere in
+# this file: the build job only compiles, packages, installs, and
+# smoke-tests in a container, and only the tag-gated release job
+# publishes a GitHub Release (contents: write).
+#
+# How it works: the frontend tests run on the Ubuntu runner; the real
+# build runs inside an archlinux/archlinux container (Docker on the
+# runner), because an Ubuntu runner cannot build a native Arch package.
+# The container installs the Arch build/runtime dependencies, builds the
+# Tauri `pacman` bundle (a .tar.gz holding a generated PKGBUILD +
+# .SRCINFO + data/ tree — NOT a ready package), runs `makepkg` as a
+# non-root `builder` user to produce the .pkg.tar.zst, then installs it
+# with pacman, validates metadata/file list/linkage/desktop entry/
+# GStreamer elements, runs a launch smoke test under Xvfb, and removes
+# it again. The .pkg.tar.zst, its SHA256 sidecar, and the PKGBUILD
+# archive are uploaded as artifacts.
+#
+# Triggers: pushes/PRs to feature/native-arch-package and main, v* tags,
+# manual dispatch. The release job runs ONLY on v* tag pushes.
+#
+# NOTE: this file cannot be pushed through the GitHub API (403 on
+# .github/workflows/* paths). It must be applied through the GitHub web
+# UI before CI can run. Until then, no build, artifact, or release may
+# be claimed. The RGBA icons (icons/*.png) likewise must be uploaded
+# through the web UI; binary files are never pushed through the API.
+#
+# The release step is idempotent: if a release (e.g. created alongside
+# the tag in the web UI) already exists for the tag, the artifacts are
+# uploaded to it and the draft is published, instead of failing on a
+# duplicate `gh release create`.
+#
+# Known limitations (see docs/OPERATIONS.md §15.2): the Worker CORS
+# exception for the desktop origin is deployed, but the real desktop
+# `Origin` header has never been observed and catalog loading inside
+# the desktop app on Arch is still unverified. The Xvfb smoke test
+# proves the installed app launches without GStreamer/GLib fatal
+# errors; it does NOT prove audio output or catalog loading.
+
+name: SONORA Arch Linux (native package)
+
+on:
+  push:
+    branches: [feature/native-arch-package, main]
+    tags: ['v*']
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Build + validate native Arch package
+    runs-on: ubuntu-22.04
+    timeout-minutes: 60
+    steps:
+      - name: Check out
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+      - name: Set up Node.js
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: '20'
+      - name: Run frontend tests
+        run: node --test tests/*.test.js
+      - name: Write container build scripts
+        run: |
+          mkdir -p "$RUNNER_TEMP/ci-scripts"
+          cat > "$RUNNER_TEMP/ci-scripts/arch-root.sh" <<'ROOT_EOS'
+          # Runs as root inside the Arch container: installs packages,
+          # hands the build to the non-root builder user, then validates
+          # the installed package. Never run makepkg as root.
+          set -euo pipefail
+          echo '--- install Arch build/runtime dependencies ---'
+          pacman -Syu --noconfirm --needed base-devel rust nodejs webkit2gtk-4.1 gtk3 gstreamer gst-plugins-base gst-plugins-good gst-plugins-bad gst-libav librsvg xorg-server-xvfb desktop-file-utils namcap
+          id builder 2>/dev/null || useradd -m builder
+          mkdir -p /tmp/sonora-pkgbuild
+          chown -R builder:builder /work /tmp/sonora-pkgbuild
+          echo '--- build as builder ---'
+          su - builder -s /bin/bash /ci-scripts/arch-builder.sh
+          echo '--- validation (root) ---'
+          PKG=$(echo /work/dist/*.pkg.tar.zst)
+          echo "package: $PKG"
+          ls -l /work/dist/
+          pacman -Qip "$PKG" | tee /tmp/pkginfo.txt
+          grep -q '^Name.*: sonora-bin' /tmp/pkginfo.txt
+          grep -q '^Version.*: 0.1.1-1' /tmp/pkginfo.txt
+          for dep in webkit2gtk-4.1 gtk3 gstreamer gst-plugins-base gst-plugins-good gst-plugins-bad gst-libav glib2; do
+            grep -q "$dep" /tmp/pkginfo.txt || { echo "MISSING DECLARED DEP: $dep"; exit 1; }
+          done
+          pacman -U --noconfirm "$PKG"
+          pacman -Ql sonora-bin | tee /tmp/filelist.txt
+          grep -q '/usr/bin/sonora$' /tmp/filelist.txt
+          grep -q '/usr/share/applications/sonora.desktop$' /tmp/filelist.txt
+          grep -q 'gstreamer-1.0/libgsttauriasset.so$' /tmp/filelist.txt
+          grep -q 'hicolor/512x512/apps/sonora.png$' /tmp/filelist.txt
+          grep -q 'hicolor/32x32/apps/sonora.png$' /tmp/filelist.txt
+          SO_COUNT=$(grep -c '\.so$' /tmp/filelist.txt)
+          echo "bundled .so files: $SO_COUNT (expect 1: the Tauri asset:// plugin)"
+          [ "$SO_COUNT" -eq 1 ]
+          ldd /usr/bin/sonora | tee /tmp/ldd.txt
+          if grep -q 'not found' /tmp/ldd.txt; then echo 'MISSING LINKED LIBRARIES'; exit 1; fi
+          grep -q 'libwebkit2gtk-4.1' /tmp/ldd.txt
+          desktop-file-validate /usr/share/applications/sonora.desktop
+          echo '--- namcap (advisory only) ---'
+          namcap "$PKG" || true
+          echo '--- GStreamer elements (host plugins) ---'
+          for e in appsrc autoaudiosink giostreamsrc decodebin faad avdec_mp3 flacdec wavparse pulsesink; do
+            gst-inspect-1.0 "$e" >/dev/null || { echo "MISSING ELEMENT: $e"; exit 1; }
+          done
+          echo '--- Xvfb launch smoke test ---'
+          RC=0
+          xvfb-run -a -s '-screen 0 1280x800x24' timeout -s TERM 20 /usr/bin/sonora > /tmp/sonora-smoke.log 2>&1 || RC=$?
+          echo "smoke exit code: $RC (124 = still running when the timeout fired)"
+          cat /tmp/sonora-smoke.log
+          [ "$RC" -eq 124 ]
+          if grep -qiE 'critical.*gst|gst.*critical|element .* not found|gstreamer.*not found' /tmp/sonora-smoke.log; then
+            echo 'FATAL GSTREAMER/GLIB PATTERN IN SMOKE LOG'
+            exit 1
+          fi
+          echo '--- clean removal ---'
+          pacman -Rns --noconfirm sonora-bin
+          test ! -e /usr/bin/sonora
+          echo 'ALL VALIDATION PASSED'
+          ROOT_EOS
+          cat > "$RUNNER_TEMP/ci-scripts/arch-builder.sh" <<'BUILDER_EOS'
+          # Runs as the non-root builder user inside the Arch container:
+          # builds the Tauri pacman bundle and runs makepkg.
+          set -euo pipefail
+          export PATH="$HOME/.cargo/bin:$PATH"
+          cd /work
+          rustc --version
+          cargo --version
+          node --version
+          cargo install tauri-cli --version "=2.13.0"
+          cargo tauri --version
+          node scripts/stage-desktop.mjs
+          node --test tests/*.test.js
+          cd src-tauri
+          cargo tauri build
+          cd /work
+          ARCHIVE=$(echo src-tauri/target/release/bundle/pacman/*.tar.gz)
+          echo "pacman archive: $ARCHIVE"
+          [ -f "$ARCHIVE" ]
+          ls -l src-tauri/target/release/bundle/pacman/
+          rm -rf /tmp/sonora-pkgbuild
+          mkdir -p /tmp/sonora-pkgbuild
+          cp "$ARCHIVE" /tmp/sonora-pkgbuild/
+          cd /tmp/sonora-pkgbuild
+          tar -xzf "$(basename "$ARCHIVE")"
+          ls -l
+          cat PKGBUILD
+          [ -f .SRCINFO ] && cat .SRCINFO
+          makepkg --noconfirm
+          ls -l ./*.pkg.tar.zst
+          mkdir -p /work/dist
+          cp ./*.pkg.tar.zst /work/dist/
+          cp "$ARCHIVE" /work/dist/
+          cd /work/dist
+          PKGFILE=$(ls *.pkg.tar.zst)
+          sha256sum "$PKGFILE" > "$PKGFILE.sha256"
+          cat "$PKGFILE.sha256"
+          BUILDER_EOS
+          chmod +x "$RUNNER_TEMP/ci-scripts/"*.sh
+          ls -l "$RUNNER_TEMP/ci-scripts/"
+      - name: Build and validate in Arch Linux container
+        run: |
+          docker run --rm \
+            -v "$GITHUB_WORKSPACE:/work" \
+            -v "$RUNNER_TEMP/ci-scripts:/ci-scripts:ro" \
+            -w /work \
+            archlinux/archlinux:latest \
+            bash /ci-scripts/arch-root.sh
+      - name: Upload artifacts
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: sonora-arch-package
+          path: dist/*
+          if-no-files-found: error
+          retention-days: 30
+
+  release:
+    name: Publish GitHub Release
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-22.04
+    permissions:
+      contents: write
+    steps:
+      - name: Check out
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+      - name: Download artifacts
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: sonora-arch-package
+          path: artifacts
+      - name: Create release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          ls -l artifacts/
+          RELEASE_NOTES="SONORA desktop shell (Tauri 2 + WebKitGTK), version $GITHUB_REF_NAME, Arch Linux only.
+
+          Install: sudo pacman -U ./sonora-bin-0.1.1-1-x86_64.pkg.tar.zst (uses the host GTK/WebKitGTK/GStreamer libraries and plugins; no bundled runtime). Uninstall: sudo pacman -Rns sonora-bin. The SHA256 sidecar and the PKGBUILD archive are attached alongside the package.
+
+          Status: the Worker CORS exception for the desktop origin is deployed. The real desktop Origin header has never been observed and catalog loading inside the desktop app on Arch is still unverified — see docs/OPERATIONS.md §15.2."
+          if gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
+            gh release upload "$GITHUB_REF_NAME" artifacts/* --clobber
+            gh release edit "$GITHUB_REF_NAME" --draft=false
+          else
+            gh release create "$GITHUB_REF_NAME" \
+              --title "SONORA Desktop $GITHUB_REF_NAME (Arch Linux)" \
+              --notes "$RELEASE_NOTES" \
+              --prerelease \
+              artifacts/*
+          fi
