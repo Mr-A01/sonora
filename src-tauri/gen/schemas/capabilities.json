@@ -1,0 +1,1 @@
+{"default":{"identifier":"default","description":"Minimal capabilities: no filesystem, shell, dialog, or network plugin is granted. Local files use the browser file input.","local":true,"windows":["main"],"permissions":[]}}
