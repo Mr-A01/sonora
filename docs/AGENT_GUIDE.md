@@ -12,21 +12,23 @@ One product with two halves in one Git repository:
 
 | Half | What it is | Where |
 |---|---|---|
-| Public player | Static HTML/CSS/vanilla JS music player. No build step. | `index.html`, `css/`, `js/`, `audio/` |
+| Public player | Static HTML/CSS/vanilla JS music player. No build step. | `index.html`, `css/`, `js/` (no `audio/` directory exists; there is no static catalog fallback) |
 | Audio Studio | Unified Web Audio DSP engine + pure DSP helpers | `js/eq.js`, `js/dsp.js`, `css/eq.css`, `tests/` |
 | PWA | Manifest, icons, app-shell service worker | `manifest.webmanifest`, `sw.js`, `icons/` |
-| Desktop | Tauri 2 Linux shell (CI-built native Arch package; see OPERATIONS) | `src-tauri/`, `scripts/stage-desktop.mjs` |
+| Desktop and mobile | Tauri 2 shell: Windows portable EXE, four Android APKs, native Arch package, DEB, AppImage (CI-built; see OPERATIONS §15) | `src-tauri/`, `scripts/stage-desktop.mjs` |
 | Cloud backend | Cloudflare Worker that ingests audio from owner Telegram DMs, stores it in Dropbox, cleans metadata with Workers AI, and publishes a catalog. | `cloud/worker/` |
 | Telegram management | The only management interface: persistent menu, commands, draft review, Dropbox connect/verify/disconnect, status and error reports. | Telegram bot (see `cloud/worker/src/routes/telegram.js`) |
 | Technical docs | The only project documentation directory. | `docs/` |
 
-The player reads `GET /api/manifest.json` from the Worker when
-`window.SONORA_API` is set; otherwise it reads the static `audio/manifest.json`,
-which is an intentionally empty fallback. Correction (verified in
-`loadManifest()`): when a remote request *succeeds* but returns zero tracks,
-the player returns early and does **not** then fetch the static file; the
-static file is fetched only when the remote request fails. An empty remote
-catalog therefore stays empty. This behaviour is preserved, not changed.
+The player reads `GET /api/manifest.json` from the Worker configured
+in `window.SONORA_API`. There is no static catalog fallback: no
+`audio/` directory and no `audio/manifest.json` exist in this tree,
+and the service-worker and staging tests assert that none is
+staged or cached. Correction (verified in `loadManifest()` and in
+the player source): when a remote request *succeeds* but returns
+zero tracks, the player shows an empty catalog; when the request
+fails, it shows an unavailable state. No bundled or demo catalog
+is ever shown. This behaviour is preserved, not changed.
 
 ### Product boundaries (do not silently expand)
 
@@ -63,9 +65,9 @@ catalog therefore stays empty. This behaviour is preserved, not changed.
 ├── icons/                  PWA/desktop icons (generated PNGs)
 ├── tests/                  frontend node:test suites (DSP + wiring + manifest
 │                           contract + service worker)
-├── src-tauri/              Tauri 2 shell (desktop app, Linux; native Arch package)
+├── src-tauri/              Tauri 2 shell (Windows portable EXE, Android APKs, Linux Arch/DEB/AppImage; see OPERATIONS §15)
 ├── scripts/stage-desktop.mjs  copies only player files into desktop/dist
-├── audio/manifest.json     static fallback catalog (starts empty)
+├── (no audio/ directory: no static catalog fallback exists)
 ├── cloud/worker/
 │   ├── src/index.js        fetch / queue / scheduled entrypoints
 │   ├── src/routes/         public.js, telegram.js, media.js, health.js,
@@ -86,7 +88,7 @@ catalog therefore stays empty. This behaviour is preserved, not changed.
 │   ├── package.json        wrangler scripts
 │   └── wrangler.jsonc      bindings, queue + DLQ, cron, vars (no assets binding)
 ├── docs/                   this file + ARCHITECTURE + DEVELOPMENT + OPERATIONS
-├── .github/workflows/      GitHub Pages deployment + Cloudflare production deploy
+├── .github/workflows/      GitHub Pages deployment + Cloudflare production deploy + desktop/mobile packaging (arch-linux, linux-deb-appimage, windows, android, cargo-lock)
 ├── AGENTS.md               pointer to this file
 ├── README.md               English overview
 ├── README-fa.md            Persian overview
@@ -98,9 +100,9 @@ catalog therefore stays empty. This behaviour is preserved, not changed.
 | Change | Read first |
 |---|---|
 | Player UI, routing, playback | `js/app.js`, then `js/data.js` for catalog shape |
-| Static catalog entries | `audio/manifest.json`, `js/data.js` header comment |
+| Catalog entries | the Worker manifest only (`cloud/worker/src/routes/public.js`); there is no static catalog file |
 | Equalizer / Web Audio | `js/eq.js`, `js/dsp.js`, `css/eq.css` |
-| Audio Studio / PWA / desktop | `docs/ARCHITECTURE.md` §13, `docs/OPERATIONS.md` §15 |
+| Audio Studio / PWA / desktop and mobile | `docs/ARCHITECTURE.md` §13, `docs/OPERATIONS.md` §15 |
 | Browser ID3 tags or cover art | `js/id3.js` (mirrors `cloud/worker/src/services/tags.js` semantics) |
 | API surface | `cloud/worker/src/index.js` — every route is registered there |
 | Public catalog payload | `src/routes/public.js` (`toManifestTrack`, `getManifest`) |
@@ -253,7 +255,9 @@ verification.
 - Never commit `.dev.vars`, real tokens, stored media files, or D1 dumps.
 - Never log tokens; `logError`/`console.error` payloads are category+message only.
 - Dropping or reordering tracks in Git is fine; **do not** delete
-  `audio/manifest.json` entries or stored media/D1 data as part of a refactor.
+  stored media or D1 data as part of a refactor. (There is no
+  `audio/manifest.json` in this tree; the catalog lives only in D1
+  and is served by the Worker.)
 - Deletion is idempotent and asynchronous; a row in `status='deleting'` is not
   deleted. Cleanup retries come from the cron and from re-running cleanup for
   `deleting` tracks; there is no web retry action.

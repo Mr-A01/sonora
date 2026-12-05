@@ -10,10 +10,11 @@ Entry point for coding agents working in this repository.
 3. The actual source and configuration override all documentation. If they
    disagree, verify the code and update the docs in the same change.
 
-Layout: static player at the root (`index.html`, `css/`, `js/`, `audio/`), the
-Cloudflare backend in `cloud/worker/` (independently buildable), all technical
-docs in `docs/`. There is no web management UI and no admin SPA: Telegram is
-the only management interface.
+Layout: static player at the root (`index.html`, `css/`, `js/`; no `audio/`
+directory and no static catalog fallback), the Cloudflare backend in
+`cloud/worker/` (independently buildable), the Tauri desktop/mobile shell in
+`src-tauri/`, all technical docs in `docs/`. There is no web management UI
+and no admin SPA: Telegram is the only management interface.
 
 Do not add a second documentation directory, a per-subsystem README, a framework
 or bundler for the player, or a mandatory external AI-provider dependency.

@@ -775,25 +775,38 @@ the static upload of `.` matches the current static site.
 
 ### 13.6 Desktop (Tauri 2, Linux shell, native Arch package)
 
-`src-tauri/` holds a minimal Tauri 2 shell: `Cargo.toml`, `src/main.rs`,
-`build.rs`, `tauri.conf.json` (`frontendDist` → generated `desktop/dist`,
-`pacman` target only, CSP allowing the player's CDN fonts/images,
-`https:` manifest/media fetches and `blob:` media), and an empty
-`capabilities/default.json` (no fs/shell plugins).
+`src-tauri/` holds a minimal Tauri 2 shell: `Cargo.toml`, `src/main.rs`
+(desktop binary entry point), `src/lib.rs` (shared builder with the
+mobile entry point for Android/iOS), `build.rs`, `tauri.conf.json`
+(`frontendDist` → generated `desktop/dist`, bundle targets
+`pacman`/`deb`/`appimage`/`app`, CSP allowing the player's CDN
+fonts/images, `https:` manifest/media fetches and `blob:` media),
+and an empty `capabilities/default.json` (no fs/shell plugins).
 `scripts/stage-desktop.mjs` (Node, no bundler) copies only
 `index.html`, `css/`, `js/`, `icons/`, `manifest.webmanifest` and
 `sw.js` (15 files) into `desktop/dist`; the web root remains the single
 source of truth. Version `0.1.1`. The Tauri CLI is pinned to `2.13.0`
-(the first release with the `pacman` bundle target); CI builds the
-native Arch package in a real Arch Linux container and runs `makepkg`
-(`.github/workflows/arch-linux.yml`). The package is named
-`sonora-bin`, links against the host GTK/WebKitGTK/GStreamer
-libraries, and declares the host runtime dependencies (including the
-GStreamer plugin packages WebKitGTK leaves optional). The online
-catalog works in the desktop app through the scoped opaque-origin CORS
-exception in §2 (deployed); the desktop `Origin` header itself and
-catalog loading inside a real desktop build are still unverified. See
-OPERATIONS §15.
+(the first release with the `pacman` bundle target). CI builds five
+artifact families from one config: the native Arch package in a real
+Arch Linux container with `makepkg` (`arch-linux.yml`), a DEB and an
+AppImage on Ubuntu 22.04 (`linux-deb-appimage.yml`), a portable
+Windows EXE that needs the system WebView2 runtime
+(`windows.yml`), and four Android APKs from scaffolding generated
+by `cargo tauri android init` (`android.yml`). Every CI job selects
+its bundle with an explicit `--bundles` flag; the config target
+list is the union, not a per-job instruction. All Linux targets use
+the host GTK/WebKitGTK/GStreamer libraries and plugins: the Arch
+package is named `sonora-bin` and declares the host runtime
+dependencies (including the GStreamer plugin packages WebKitGTK
+leaves optional), the DEB declares the Ubuntu runtime names, and
+the AppImage bundles no GStreamer runtime
+(`bundleMediaFramework: false`). No `Cargo.lock` exists until real
+cargo generates one via the dispatch-only workflow (see OPERATIONS
+§15.8). The online catalog works in the desktop app through the
+scoped opaque-origin CORS exception in §2 (deployed); the desktop
+`Origin` header itself and catalog loading inside a real desktop
+build are still unverified, and the Windows and Android origins
+are unknown. See OPERATIONS §15.
 
 ### 13.7 Licensing assessment (Aurora / MusicBazi)
 
