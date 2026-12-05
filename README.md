@@ -121,8 +121,14 @@ Microsoft and relaunch. It bundles no browser engine.
 adb install SONORA-0.1.1-android-arm64-v8a.apk
 ```
 
-APKs built without the owner's signing secrets are labelled
-`-unsigned` and are validation builds only, not release-ready.
+APKs built without the owner's signing secrets are TEST-SIGNED
+with a random ephemeral key generated for that run only (see the
+`TEST-SIGNED.txt` marker in each artifact and the certificate
+fingerprint in the run log). They are installable for testing
+but are not release signatures: uninstall a test-signed app
+before installing a release-key build, because Android updates
+require identical signatures. Physical-device testing is still
+the owner's step and has not been done from CI.
 
 ### Arch Linux: native package
 

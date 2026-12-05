@@ -864,15 +864,26 @@ Signing: release APKs are signed in CI with `apksigner`
 (`ANDROID_KEYSTORE_BASE64`, `ANDROID_KEYSTORE_PASSWORD`,
 `ANDROID_KEY_ALIAS`, `ANDROID_KEY_PASSWORD`). The keystore is
 decoded in the runner only, used once, and deleted in the same
-step; no key material is committed or logged. If any secret is
-absent, the job uploads UNSIGNED validation APKs, stages them
-with `-unsigned` in the filename, adds an `UNSIGNED.txt` marker
-to each artifact, and verifies nothing about signatures. Never
-describe an unsigned APK as signed or release-ready. The owner
-provisions the keystore (a new upload key, kept outside the
-repo); rotating it later requires re-signing, and already
-installed APKs signed with the old key cannot be updated
-in place by APKs signed with a new key.
+step; no key material is committed or logged. That real-signing
+path is unchanged by test signing.
+
+Test signing (temporary, for testing only): when any secret is
+absent, the job generates an ephemeral debug keystore inside the
+run (`keytool`, random password, deleted in the same step, never
+stored, never reused across runs) and signs all four APKs with
+`apksigner` (v1+v2+v3), printing `apksigner verify --print-certs`
+output including the certificate SHA-256 fingerprint so the
+tester can confirm identity. The staged APKs keep their canonical
+filenames and each artifact carries a `TEST-SIGNED.txt` marker
+stating the key is random per run. A test-signed APK is NOT a
+release signature and must never be described as signed or
+release-ready. Before installing a build signed with the real
+release key, uninstall the test-signed app: Android requires
+identical signatures for updates. The owner provisions the
+keystore (a new upload key, kept outside the repo); rotating it
+later requires re-signing, and already installed APKs signed
+with the old key cannot be updated in place by APKs signed with
+a new key.
 
 Galaxy S6 statement (verified vs assumed, kept separate): the
 Galaxy S6 (Exynos 7420) is 64-bit hardware, but Samsung shipped
@@ -889,13 +900,19 @@ and remote playback and seeking work.
 There is no `Cargo.lock` in the repository until real cargo
 generates one. The exact pins in `src-tauri/Cargo.toml`
 (`tauri =2.13.0`, `tauri-build =2.8.0`) are the determinism
-mechanism until then; do not loosen them. The dispatch-only
-workflow `.github/workflows/cargo-lock.yml` installs Rust, runs
-`cargo generate-lockfile` in `src-tauri/`, asserts the lockfile
-names the `sonora` and `tauri` packages, and commits only
-`src-tauri/Cargo.lock` back to `release/desktop-distribution`
-with `[skip ci]`. It refuses any other branch and has no other
-trigger, so it cannot loop. After the lockfile lands, every Rust
+mechanism until then; do not loosen them. The lockfile lands
+through a guarded `cargo-lock` job in
+`.github/workflows/arch-linux.yml`: on pushes to
+`release/desktop-distribution` or `main` it installs Rust, runs
+`cargo generate-lockfile`, and commits ONLY `src-tauri/Cargo.lock`
+back with `[skip ci]` when the lockfile is absent or stale; when
+it is current, the job exits without committing. It never runs on
+pull requests or tags, so it cannot loop. The standalone
+dispatch-only workflow `.github/workflows/cargo-lock.yml` stays
+in the tree for manual use after merge to `main`: GitHub does
+not list or dispatch workflows that exist only on a non-default
+branch, so the dispatch-only file alone cannot land the lockfile
+from this branch. After the lockfile lands, every Rust
 CI job verifies it with `cargo generate-lockfile --locked`
 (which fails if `Cargo.toml` and the lockfile disagree) before
 building; before it lands, the same jobs print that no lockfile
