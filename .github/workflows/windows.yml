@@ -3,9 +3,14 @@
 # Windows only, x86_64 only. The deliverable is the genuine release
 # executable (target/release/sonora.exe) collected as a portable
 # artifact with a SHA256 sidecar. No NSIS/MSI installer is built:
-# bundle.windows has no nsis/wix section on purpose, and the config
-# targets list is overridden here with --bundles app so no installer
-# target is attempted.
+# bundle.windows has no nsis/wix section on purpose, and the build
+# runs with --no-bundle so the bundler never runs and no installer
+# target is attempted. (--bundles app is NOT a valid Windows bundle
+# type: the CLI only accepts msi/nsis there, and run #8 on c62b4e1
+# failed in 0s on argument validation with exactly that error,
+# before any build work happened. --no-bundle still compiles the
+# release binary, runs beforeBuildCommand, and embeds frontendDist;
+# it only skips the installer/bundling step.)
 #
 # WebView2 honesty: the exe is NOT standalone. It needs the system
 # Microsoft Edge WebView2 runtime: preinstalled on Windows 11 and
@@ -89,7 +94,7 @@ jobs:
           }
           Get-ChildItem desktop/dist | Format-Table Name, Length
           Write-Host 'staged frontend present: desktop/dist/index.html'
-      - name: Build (portable app bundle only, no installer)
+      - name: Build (portable exe only, no bundle, no installer)
         working-directory: src-tauri
         shell: pwsh
         # Re-stage immediately before cargo: the staging script resolves
@@ -100,7 +105,7 @@ jobs:
         run: |
           node ../scripts/stage-desktop.mjs
           if ($LASTEXITCODE -ne 0) { throw 'staging failed before cargo tauri build' }
-          cargo tauri build --bundles app
+          cargo tauri build --no-bundle
       - name: Verify the genuine release executable
         shell: pwsh
         run: |
