@@ -1,0 +1,113 @@
+# SONORA Windows portable EXE (Tauri 2 + WebView2).
+#
+# Windows only, x86_64 only. The deliverable is the genuine release
+# executable (target/release/sonora.exe) collected as a portable
+# artifact with a SHA256 sidecar. No NSIS/MSI installer is built:
+# bundle.windows has no nsis/wix section on purpose, and the config
+# targets list is overridden here with --bundles app so no installer
+# target is attempted.
+#
+# WebView2 honesty: the exe is NOT standalone. It needs the system
+# Microsoft Edge WebView2 runtime: preinstalled on Windows 11 and
+# present on most updated Windows 10 systems. On a machine without
+# it the app cannot render and the user must install the Evergreen
+# WebView2 Runtime from Microsoft. bundle.windows.webviewInstallMode
+# (downloadBootstrapper) only affects installer builds; no installer
+# runs for the portable exe, so nothing downloads WebView2 for it.
+# A fixed-version runtime bundle (+~180 MB) was rejected as
+# disproportionate for this app; see docs/OPERATIONS.md §15.6.
+# The bundler derives the .exe icon from the existing RGBA PNGs; no
+# .ico file is invented or committed.
+#
+# No launch smoke test is claimed: a GUI app cannot be meaningfully
+# smoke-tested on a headless runner, and no Windows machine was
+# available here. Verification here is: the exe exists, is a real PE
+# (MZ header), is non-trivial in size, and carries a SHA256 sidecar.
+# Running it on a real Windows machine with and without WebView2
+# remains the owner's step (see OPERATIONS §15.6 checklist).
+#
+# Triggers: pushes to release/desktop-distribution and main, v* tags,
+# PRs to main, manual dispatch. No production secrets are used.
+# No pages concurrency group is used.
+#
+# NOTE: this file cannot be pushed through the GitHub API (403 on
+# .github/workflows/* paths). It must be applied through the GitHub
+# web UI before CI can run. Until then, no Windows artifact may be
+# claimed.
+
+name: SONORA Windows (portable EXE)
+
+on:
+  push:
+    branches: [release/desktop-distribution, main]
+    tags: ['v*']
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Build portable Windows EXE + SHA256
+    runs-on: windows-2022
+    timeout-minutes: 60
+    steps:
+      - name: Check out
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+      - name: Set up Node.js
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: '22'
+      - name: Run frontend tests
+        run: node --test tests
+      - name: Install stable Rust
+        uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1 (stable)
+        with:
+          toolchain: stable
+          targets: x86_64-pc-windows-msvc
+      - name: Verify Cargo.lock currency when a lockfile exists
+        shell: pwsh
+        run: |
+          if (Test-Path src-tauri/Cargo.lock) {
+            Write-Host 'Cargo.lock present: verifying it is current (--locked check)'
+            cargo generate-lockfile --locked --manifest-path src-tauri/Cargo.toml
+          } else {
+            Write-Host 'No Cargo.lock yet: exact crate pins in Cargo.toml are the determinism mechanism (see OPERATIONS §15.8)'
+          }
+      - name: Install Tauri CLI (pinned, never ^2)
+        run: cargo install tauri-cli --version "=2.13.0"
+      - name: Stage the player
+        run: node scripts/stage-desktop.mjs
+      - name: Build (portable app bundle only, no installer)
+        working-directory: src-tauri
+        run: cargo tauri build --bundles app
+      - name: Verify the genuine release executable
+        shell: pwsh
+        run: |
+          $exe = 'src-tauri/target/release/sonora.exe'
+          if (-not (Test-Path $exe)) { throw "missing $exe" }
+          $item = Get-Item $exe
+          Write-Host "exe size bytes: $($item.Length)"
+          if ($item.Length -lt 100000) { throw 'exe is suspiciously small; refusing to ship it' }
+          $magic = Get-Content -AsByteStream -TotalCount 2 -Path $exe
+          if (-not ($magic[0] -eq 77 -and $magic[1] -eq 90)) { throw 'exe does not start with the MZ PE header' }
+          Write-Host 'PE header (MZ) confirmed; WebView2 runtime is a host requirement, not bundled (see workflow header).'
+      - name: Stage portable artifact + SHA256 sidecar
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path dist-windows | Out-Null
+          $name = 'SONORA-0.1.1-windows-x64-portable.exe'
+          Copy-Item src-tauri/target/release/sonora.exe "dist-windows/$name"
+          $hash = (Get-FileHash -Algorithm SHA256 "dist-windows/$name").Hash.ToLower()
+          "$hash  $name" | Out-File -Encoding ascii "dist-windows/$name.sha256"
+          Get-ChildItem dist-windows | Format-Table Name, Length
+          Get-Content "dist-windows/$name.sha256"
+      - name: Upload artifacts
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: SONORA-windows-x64-portable
+          path: dist-windows/*
+          if-no-files-found: error
+          retention-days: 30

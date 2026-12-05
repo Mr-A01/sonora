@@ -14,11 +14,17 @@
 # non-root `builder` user to produce the .pkg.tar.zst, then installs it
 # with pacman, validates metadata/file list/linkage/desktop entry/
 # GStreamer elements, runs a launch smoke test under Xvfb, and removes
-# it again. The .pkg.tar.zst, its SHA256 sidecar, and the PKGBUILD
-# archive are uploaded as artifacts.
+# it again. The .pkg.tar.zst, its SHA256 sidecar, and the PKGBUILD +
+# .SRCINFO files (copied into dist/ by the builder script) are
+# uploaded as artifacts under the name SONORA-linux-pacman.
 #
-# Triggers: pushes/PRs to feature/native-arch-package and main, v* tags,
-# manual dispatch. The release job runs ONLY on v* tag pushes.
+# Triggers: pushes to release/desktop-distribution and main, v* tags,
+# PRs to main, manual dispatch. The release job runs ONLY on v* tag pushes.
+#
+# Targets semantics: the config lists the full bundle-target union
+# (pacman, deb, appimage, app); this job selects pacman explicitly
+# with --bundles, so its output is identical to the pacman-only era
+# (see docs/OPERATIONS.md §15.4).
 #
 # NOTE: this file cannot be pushed through the GitHub API (403 on
 # .github/workflows/* paths). It must be applied through the GitHub web
@@ -42,7 +48,7 @@ name: SONORA Arch Linux (native package)
 
 on:
   push:
-    branches: [feature/native-arch-package, main]
+    branches: [release/desktop-distribution, main]
     tags: ['v*']
   pull_request:
     branches: [main]
@@ -62,7 +68,7 @@ jobs:
       - name: Set up Node.js
         uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
-          node-version: '20'
+          node-version: '22'
       - name: Run frontend tests
         run: node --test tests/*.test.js
       - name: Write container build scripts
@@ -138,8 +144,14 @@ jobs:
           cargo tauri --version
           node scripts/stage-desktop.mjs
           node --test tests/*.test.js
+          if [ -f src-tauri/Cargo.lock ]; then
+            echo 'Cargo.lock present: verifying it is current (--locked check)'
+            cargo generate-lockfile --locked --manifest-path src-tauri/Cargo.toml
+          else
+            echo 'No Cargo.lock yet: exact crate pins in Cargo.toml are the determinism mechanism (see OPERATIONS §15.8)'
+          fi
           cd src-tauri
-          cargo tauri build
+          cargo tauri build --bundles pacman
           cd /work
           # The bundler writes the .tar.gz (data/ tree only) plus sibling
           # PKGBUILD + .SRCINFO files beside it — the archive does NOT
@@ -165,6 +177,11 @@ jobs:
           mkdir -p /work/dist
           cp ./*.pkg.tar.zst /work/dist/
           cp "$ARCHIVE" /work/dist/
+          # PKGBUILD/.SRCINFO must reach dist/ or the claimed artifact
+          # upload is empty: the bundler writes them beside the
+          # archive, never inside it. Copy, do not move: makepkg
+          # already consumed the copies in this directory.
+          cp PKGBUILD .SRCINFO /work/dist/
           cd /work/dist
           PKGFILE=$(ls *.pkg.tar.zst)
           sha256sum "$PKGFILE" > "$PKGFILE.sha256"
@@ -180,10 +197,16 @@ jobs:
             -w /work \
             archlinux/archlinux:latest \
             bash /ci-scripts/arch-root.sh
+      - name: Assert PKGBUILD files reached dist
+        run: |
+          ls -l dist/
+          test -f dist/PKGBUILD || { echo 'BUG: PKGBUILD was not copied into dist/'; exit 1; }
+          test -f dist/.SRCINFO || { echo 'BUG: .SRCINFO was not copied into dist/'; exit 1; }
+          test -n "$(ls dist/*.pkg.tar.zst)" || { echo 'BUG: no .pkg.tar.zst in dist/'; exit 1; }
       - name: Upload artifacts
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
-          name: sonora-arch-package
+          name: SONORA-linux-pacman
           path: dist/*
           if-no-files-found: error
           retention-days: 30
@@ -201,16 +224,20 @@ jobs:
       - name: Download artifacts
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
-          name: sonora-arch-package
+          name: SONORA-linux-pacman
           path: artifacts
       - name: Create release
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           ls -l artifacts/
+          test -f artifacts/PKGBUILD || { echo 'PKGBUILD missing from artifacts'; exit 1; }
+          test -f artifacts/.SRCINFO || { echo '.SRCINFO missing from artifacts'; exit 1; }
+          PKGFILE=$(ls artifacts/*.pkg.tar.zst | head -n 1 | xargs basename)
+          echo "package file: $PKGFILE"
           RELEASE_NOTES="SONORA desktop shell (Tauri 2 + WebKitGTK), version $GITHUB_REF_NAME, Arch Linux only.
 
-          Install: sudo pacman -U ./sonora-bin-0.1.1-1-x86_64.pkg.tar.zst (uses the host GTK/WebKitGTK/GStreamer libraries and plugins; no bundled runtime). Uninstall: sudo pacman -Rns sonora-bin. The SHA256 sidecar and the PKGBUILD archive are attached alongside the package.
+          Install: sudo pacman -U ./$PKGFILE (uses the host GTK/WebKitGTK/GStreamer libraries and plugins; no bundled runtime). Uninstall: sudo pacman -Rns sonora-bin. The SHA256 sidecar and the PKGBUILD + .SRCINFO files are attached alongside the package.
 
           Status: the Worker CORS exception for the desktop origin is deployed. The real desktop Origin header has never been observed and catalog loading inside the desktop app on Arch is still unverified — see docs/OPERATIONS.md §15.2."
           if gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
