@@ -771,7 +771,7 @@ GStreamer entries; the exact control-file versions are whatever
 the bundler wrote and are never restated here. The AppImage
 declares no runtime dependencies in the bundle: with
 `bundleMediaFramework: false` it uses the host GTK, WebKitGTK, and
-GStreamer libraries and plugins, and FUSE (`libfuse2`) is a host
+GStreamer libraries and plugins. The shared GStreamer libraries stay out of the AppImage because the build step sets linuxdeploy's LINUXDEPLOY_EXCLUDED_LIBRARIES variable, since the flag alone does not stop linuxdeploy from deploying the libraries WebKitGTK links. FUSE (`libfuse2`) is a host
 requirement for running an AppImage directly (it is not bundled;
 CI smoke-tests the extracted AppRun so the runner does not need
 FUSE). RPM, macOS, and iOS targets are intentionally not built in
