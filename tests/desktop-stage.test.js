@@ -60,7 +60,11 @@ test('desktop staging copies exactly the maintained player files, verbatim', () 
     assert.ok(!existsSync(join(out, 'audio')), 'no static catalog is staged');
     assert.ok(!existsSync(join(out, 'cloud')), 'no Worker source is staged');
   } finally {
-    rmSync(join(root, 'desktop'), { recursive: true, force: true });
+    // Cleanup scope is desktop/dist ONLY: the staging script owns that
+    // directory, and nothing else under desktop/ (or the repo) may be
+    // removed by a test. Deleting the whole desktop/ tree here was a
+    // live review finding (PR #3, P2); do not widen it again.
+    rmSync(out, { recursive: true, force: true });
   }
 });
 
@@ -70,7 +74,12 @@ test('tauri shell config agrees with the staging output and grants no plugins', 
   assert.equal(conf.identifier, 'com.mhdlabs.sonora');
   assert.equal(conf.version, '0.1.1');
   assert.equal(conf.build.frontendDist, '../desktop/dist');
-  assert.deepEqual(conf.bundle.targets, ['pacman']);
+  // Targets semantics: the config lists the full union of bundle
+  // targets, and every CI job selects its own subset with an explicit
+  // `--bundles` flag, so no job's output depends on the union order
+  // and the pacman job stays byte-identical to the pacman-only era.
+  // See docs/OPERATIONS.md §15.4 for the per-job selection table.
+  assert.deepEqual(conf.bundle.targets, ['pacman', 'deb', 'appimage', 'app']);
   for (const icon of conf.bundle.icon) {
     assert.ok(existsSync(join(root, 'src-tauri', icon)), `bundled icon exists: ${icon}`);
   }
@@ -80,6 +89,53 @@ test('tauri shell config agrees with the staging output and grants no plugins', 
   // tauri-utils); a top-level bundle.pacman key is rejected by the config
   // parser (deny_unknown_fields), which failed CI run #1 outright.
   assert.ok(!('pacman' in conf.bundle), 'no top-level bundle.pacman key: it belongs under bundle.linux');
+  // Pacman byte-equivalence: the pacman section must stay exactly as
+  // validated by the Arch CI job (package name, release, dependency
+  // names in bundler order). Any change here changes the generated
+  // PKGBUILD/.SRCINFO and the published package metadata.
+  assert.deepEqual(conf.bundle.linux.pacman, {
+    depends: ['glib2', 'gstreamer', 'gst-libav', 'gst-plugins-bad', 'gst-plugins-base', 'gst-plugins-good', 'gtk3', 'webkit2gtk-4.1'],
+    maintainer: 'MHDLabs',
+    pkgname: 'sonora-bin',
+    pkgrel: '1',
+  });
+  // DEB: host runtime dependencies, declared for the Debian control
+  // file. CI reads the real control file and asserts the webkit/gtk/
+  // gstreamer entries; these names are the Ubuntu 22.04 package names.
+  assert.ok(conf.bundle.linux.deb.depends.includes('libwebkit2gtk-4.1-0'), 'webkit2gtk runtime dep declared for deb');
+  assert.ok(conf.bundle.linux.deb.depends.includes('libgtk-3-0'), 'gtk3 runtime dep declared for deb');
+  assert.ok(conf.bundle.linux.deb.depends.includes('libgstreamer1.0-0'), 'gstreamer runtime dep declared for deb');
+  assert.ok(conf.bundle.linux.deb.depends.includes('gstreamer1.0-plugins-base'), 'gstreamer base plugins dep declared for deb');
+  assert.ok(conf.bundle.linux.deb.depends.includes('gstreamer1.0-plugins-good'), 'gstreamer good plugins dep declared for deb');
+  assert.ok(conf.bundle.linux.deb.depends.includes('gstreamer1.0-plugins-bad'), 'gstreamer bad plugins dep declared for deb');
+  assert.ok(conf.bundle.linux.deb.depends.includes('gstreamer1.0-libav'), 'ffmpeg decoder dep declared for deb');
+  // AppImage: bundleMediaFramework MUST stay false. Bundling the
+  // GStreamer runtime without its plugin modules was the December 3
+  // AppImage failure (elements not found + GLib/GStreamer criticals);
+  // the AppImage uses the host GStreamer plugins like every other
+  // target. CI additionally asserts no bundled GStreamer .so files.
+  assert.equal(conf.bundle.linux.appimage.bundleMediaFramework, false, 'AppImage must not bundle the GStreamer runtime');
+  // Windows: portable EXE decision. No NSIS/MSI installer is
+  // configured: the deliverable is the bare release executable plus
+  // a SHA256 sidecar. webviewInstallMode documents the installer
+  // behaviour only (download the WebView2 bootstrapper); it does NOT
+  // make the bare exe self-sufficient: the exe needs the system
+  // WebView2 runtime (preinstalled on Windows 11, usually present
+  // on updated Windows 10). See docs/OPERATIONS.md §15.6.
+  assert.ok(!('nsis' in (conf.bundle.windows || {})), 'no NSIS installer: portable exe only');
+  assert.ok(!('wix' in (conf.bundle.windows || {})), 'no WiX installer: portable exe only');
+  assert.equal(conf.bundle.windows.webviewInstallMode.type, 'downloadBootstrapper');
+  assert.equal(conf.bundle.windows.webviewInstallMode.silent, true);
+  // Mobile entry point: Android/iOS have no main(), so the builder
+  // must also exist as a library entry point. src/main.rs is the
+  // desktop binary entry point and is intentionally NOT the mobile
+  // one; lib.rs carries mobile_entry_point. The [lib] crate types
+  // are what the Android Gradle build links against.
+  assert.ok(existsSync(join(root, 'src-tauri', 'src', 'lib.rs')), 'shared lib.rs entry point exists for mobile');
+  assert.match(
+    readFileSync(join(root, 'src-tauri', 'src', 'lib.rs'), 'utf8'),
+    /#\[cfg_attr\(mobile, tauri::mobile_entry_point\)\]/,
+  );
   assert.equal(conf.bundle.linux.pacman.pkgname, 'sonora-bin');
   assert.equal(conf.bundle.linux.pacman.pkgrel, '1');
   assert.ok(conf.bundle.linux.pacman.depends.includes('webkit2gtk-4.1'), 'webkit2gtk runtime dep declared');
@@ -108,6 +164,13 @@ test('tauri shell config agrees with the staging output and grants no plugins', 
   // to =2.13.0.
   assert.match(cargo, /tauri = \{ version = "=2\.13\.0"/);
   assert.match(cargo, /tauri-build = \{ version = "=2\.8\.0"/);
+  // Library crate for mobile: staticlib (iOS), cdylib (Android),
+  // rlib (desktop main.rs link). The lib name is the Tauri template
+  // convention (app_lib); the first Android CI run confirms the
+  // generated Gradle project binds to it (see OPERATIONS §15.7).
+  assert.match(cargo, /\[lib\]/);
+  assert.match(cargo, /name = "app_lib"/);
+  assert.match(cargo, /crate-type = \["staticlib", "cdylib", "rlib"\]/);
   assert.doesNotMatch(cargo, /tauri-plugin/);
   const caps = JSON.parse(
     readFileSync(join(root, 'src-tauri', 'capabilities', 'default.json'), 'utf8'),

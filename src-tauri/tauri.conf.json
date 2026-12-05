@@ -33,6 +33,22 @@
     ],
     "license": "MIT",
     "linux": {
+      "appimage": {
+        "bundleMediaFramework": false,
+        "files": {}
+      },
+      "deb": {
+        "depends": [
+          "libwebkit2gtk-4.1-0",
+          "libgtk-3-0",
+          "libglib2.0-0",
+          "libgstreamer1.0-0",
+          "gstreamer1.0-plugins-base",
+          "gstreamer1.0-plugins-good",
+          "gstreamer1.0-plugins-bad",
+          "gstreamer1.0-libav"
+        ]
+      },
       "pacman": {
         "depends": [
           "glib2",
@@ -49,10 +65,19 @@
         "pkgrel": "1"
       }
     },
+    "windows": {
+      "webviewInstallMode": {
+        "silent": true,
+        "type": "downloadBootstrapper"
+      }
+    },
     "longDescription": "SONORA desktop player: the static web player in a Tauri 2 shell, with the Audio Studio DSP engine and local-file playback.",
     "shortDescription": "SONORA \u2014 Listen deeper.",
     "targets": [
-      "pacman"
+      "pacman",
+      "deb",
+      "appimage",
+      "app"
     ]
   },
   "identifier": "com.mhdlabs.sonora",
