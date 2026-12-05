@@ -226,6 +226,11 @@ jobs:
             dist/*.tar.gz
             dist/*.sha256
           if-no-files-found: error
+          # upload-artifact v4 ignores hidden files by default even when
+          # they are listed explicitly, so .SRCINFO needs this opt-in
+          # (action README for v4.6.2). The path list above is explicit,
+          # so no unrelated hidden file can be swept into the artifact.
+          include-hidden-files: true
           retention-days: 30
 
   cargo-lock:

@@ -90,6 +90,18 @@ jobs:
         run: node scripts/stage-desktop.mjs
       - name: Build DEB + AppImage (explicit --bundles selection)
         working-directory: src-tauri
+        # linuxdeploy deploys the full ldd closure of the WebKitGTK
+        # binaries, which includes the GStreamer shared libraries even
+        # though bundleMediaFramework is false (that flag only suppresses
+        # the plugin directory and the asset plugin copy). The AppImage
+        # must bundle no GStreamer runtime and use the host libraries
+        # instead, so the libraries are excluded with linuxdeploy's own
+        # LINUXDEPLOY_EXCLUDED_LIBRARIES mechanism (semicolon-separated
+        # fnmatch patterns; the regression check below still enforces
+        # the result). The DEB bundler does not run linuxdeploy, so the
+        # DEB is unaffected by this variable.
+        env:
+          LINUXDEPLOY_EXCLUDED_LIBRARIES: "libgst*.so*;libgstreamer*.so*"
         run: cargo tauri build --bundles deb,appimage
       - name: Collect bundles
         run: |

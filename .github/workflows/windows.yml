@@ -80,9 +80,27 @@ jobs:
         run: cargo install tauri-cli --version "=2.13.0"
       - name: Stage the player
         run: node scripts/stage-desktop.mjs
+      - name: Assert the staged frontend exists (fail fast, with evidence)
+        shell: pwsh
+        run: |
+          if (-not (Test-Path desktop/dist/index.html)) {
+            if (Test-Path desktop) { Get-ChildItem desktop -Recurse | Format-Table FullName, Length }
+            throw 'staged frontend missing: desktop/dist/index.html not found after staging'
+          }
+          Get-ChildItem desktop/dist | Format-Table Name, Length
+          Write-Host 'staged frontend present: desktop/dist/index.html'
       - name: Build (portable app bundle only, no installer)
         working-directory: src-tauri
-        run: cargo tauri build --bundles app
+        shell: pwsh
+        # Re-stage immediately before cargo: the staging script resolves
+        # its root from its own path, so this guarantees desktop/dist
+        # exists at cargo start from a known working directory and does
+        # not depend on the beforeBuildCommand hook cwd on Windows.
+        # The hook still runs inside the CLI as well; this is idempotent.
+        run: |
+          node ../scripts/stage-desktop.mjs
+          if ($LASTEXITCODE -ne 0) { throw 'staging failed before cargo tauri build' }
+          cargo tauri build --bundles app
       - name: Verify the genuine release executable
         shell: pwsh
         run: |
