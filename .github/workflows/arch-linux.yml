@@ -217,7 +217,14 @@ jobs:
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: SONORA-linux-pacman
-          path: dist/*
+          # Explicit list: the `dist/*` glob excludes the dotfile .SRCINFO,
+          # which the release job requires. Keep every dist/ file named here.
+          path: |
+            dist/PKGBUILD
+            dist/.SRCINFO
+            dist/*.pkg.tar.zst
+            dist/*.tar.gz
+            dist/*.sha256
           if-no-files-found: error
           retention-days: 30
 
@@ -291,12 +298,12 @@ jobs:
 
           Status: the Worker CORS exception for the desktop origin is deployed. The real desktop Origin header has never been observed and catalog loading inside the desktop app on Arch is still unverified — see docs/OPERATIONS.md §15.2."
           if gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
-            gh release upload "$GITHUB_REF_NAME" artifacts/* --clobber
+            gh release upload "$GITHUB_REF_NAME" artifacts/PKGBUILD artifacts/.SRCINFO artifacts/*.pkg.tar.zst artifacts/*.tar.gz artifacts/*.sha256 --clobber
             gh release edit "$GITHUB_REF_NAME" --draft=false
           else
             gh release create "$GITHUB_REF_NAME" \
               --title "SONORA Desktop $GITHUB_REF_NAME (Arch Linux)" \
               --notes "$RELEASE_NOTES" \
               --prerelease \
-              artifacts/*
+              artifacts/PKGBUILD artifacts/.SRCINFO artifacts/*.pkg.tar.zst artifacts/*.tar.gz artifacts/*.sha256
           fi
