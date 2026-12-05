@@ -21,8 +21,12 @@
 # runs for the portable exe, so nothing downloads WebView2 for it.
 # A fixed-version runtime bundle (+~180 MB) was rejected as
 # disproportionate for this app; see docs/OPERATIONS.md §15.6.
-# The bundler derives the .exe icon from the existing RGBA PNGs; no
-# .ico file is invented or committed.
+# The .exe icon (.ico) is generated in CI from the existing RGBA PNGs
+# with `cargo tauri icon`; no .ico file is committed. The .ico is
+# required: tauri-build 2.8.0 compiles a Windows resource file during
+# `cargo build` and fails the build when src-tauri/icons/icon.ico
+# is missing (run #11). The bundler never runs (--no-bundle), so
+# the generated .ico is used only by the build script's resource file.
 #
 # No launch smoke test is claimed: a GUI app cannot be meaningfully
 # smoke-tested on a headless runner, and no Windows machine was
@@ -94,6 +98,21 @@ jobs:
           }
           Get-ChildItem desktop/dist | Format-Table Name, Length
           Write-Host 'staged frontend present: desktop/dist/index.html'
+      - name: Generate Windows icon (.ico) from the existing PNG
+        shell: pwsh
+        # tauri-build 2.8.0 (build script, runs inside `cargo build`)
+        # REQUIRES an .ico on Windows targets: it reads the first .ico
+        # in bundle.icon, else src-tauri/icons/icon.ico, and errors when
+        # the file is missing, failing the build. The repo ships only
+        # RGBA PNGs, so generate the .ico in this ephemeral checkout
+        # from the existing 512x512 PNG with the Tauri-native generator.
+        # The file is never committed. The bundler never runs
+        # (--no-bundle), so this .ico is used only by the build script.
+        run: |
+          cargo tauri icon icons/icon-512.png --output src-tauri/icons
+          if ($LASTEXITCODE -ne 0) { throw 'cargo tauri icon failed' }
+          if (-not (Test-Path src-tauri/icons/icon.ico)) { throw 'icon.ico was not generated' }
+          Write-Host 'icon.ico generated for the Windows build'
       - name: Build (portable exe only, no bundle, no installer)
         working-directory: src-tauri
         shell: pwsh
