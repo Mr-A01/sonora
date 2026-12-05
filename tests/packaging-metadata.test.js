@@ -43,7 +43,7 @@ test('Cargo.lock guard: asserted only once a real generated lockfile lands', (t)
   const lock = readFileSync(lockPath, 'utf8');
   assert.match(lock, /\[\[package\]\]/, 'lockfile carries resolved packages');
   assert.match(lock, /name = "sonora"/);
-  assert.match(lock, /name = "tauri"\nversion = "2\.13\.0"/);
+  assert.match(lock, /name = "tauri"\r?\nversion = "2\.13\.0"/);
 });
 
 test('Android scaffolding guard: generated files asserted only after cargo tauri android init runs', (t) => {
