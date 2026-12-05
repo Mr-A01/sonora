@@ -220,6 +220,15 @@ function setImportStatus(msg){
 function updateImportDurations(){
   try{$$('[data-import-dur]').forEach(function(n){var i=+n.getAttribute('data-import-dur');if(importTracks[i])n.textContent=importTracks[i].duration||'0:00';});}catch(e){}
 }
+function refreshImportPanels(){
+  /* The import list is a snapshot baked into the page HTML at render time:
+     without an in-place refresh it keeps showing the pre-import empty state
+     (and the stored loading status) even after a track imports and plays.
+     This refreshes every rendered panel instance without a full render(),
+     which would scroll the page to the top and wipe the import form input. */
+  try{$$('[data-import-list]').forEach(function(n){n.innerHTML=importListHTML();});}catch(e){}
+  try{$$('[data-import-status]').forEach(function(n){n.textContent=window.SONORA_IMPORT_STATUS||'';});}catch(e){}
+}
 function attemptImportPlay(it,useDirect,triedFallback){
   if(useDirect)useDirectElement();else useGraphElement();
   var el=audioEl;
@@ -236,18 +245,27 @@ function attemptImportPlay(it,useDirect,triedFallback){
     console.error('import audio element error',{code:mediaError&&mediaError.code,message:mediaError&&mediaError.message,src:el.currentSrc||el.src});
     setImportStatus('Could not play this URL. The server may not serve a playable audio file, or the connection failed.');
     toast('Could not play this imported URL.');
+    refreshImportPanels();
     try{renderMini();renderPlayerIfOpen();syncPlayingRows();}catch(e){}
   };
   try{el.src=it.url;el.currentTime=0;}catch(e){}
   if(window.EQ&&EQ.applyRate&&el===graphEl)EQ.applyRate();
   var pr=el.play();
-  if(pr&&pr.catch)pr.catch(function(err){
+  if(pr&&pr.then)pr.then(function(){
+    if(audioEl!==el)return; /* stale element after a swap: ignore */
+    /* Playback actually started: the track is no longer loading, and the
+       import list snapshot in the DOM is stale — refresh it in place so
+       the imported track appears and the empty state disappears. */
+    setImportStatus('');
+    refreshImportPanels();
+  },function(err){
     if(audioEl!==el)return;
     if(!useDirect&&!triedFallback){attemptImportPlay(it,true,true);return;}
     S.playing.on=false;
     console.warn('import play failed',err);
     setImportStatus('Could not start playback for this URL.');
     toast('Could not start this imported track.');
+    refreshImportPanels();
     try{renderMini();renderPlayerIfOpen();syncPlayingRows();}catch(e){}
   });
   try{renderMini();renderPlayerIfOpen();syncPlayingRows();}catch(e){}
@@ -271,24 +289,29 @@ function removeImport(idx){
   importTracks.splice(idx,1);
   if(wasPlaying){try{audioEl.pause();}catch(e){}S.playing={al:null,i:0,t:0,on:false,ctx:null};}
   else if(S.playing.al==='__import__'&&S.playing.i>idx)S.playing.i--;
-  try{renderMini();renderPlayerIfOpen();}catch(e){}
+  try{renderMini();renderPlayerIfOpen();refreshImportPanels();}catch(e){}
 }
 function clearImports(){
   if(S.playing.al==='__import__'){try{audioEl.pause();}catch(e){}S.playing={al:null,i:0,t:0,on:false,ctx:null};}
   importTracks.length=0;
-  try{renderMini();renderPlayerIfOpen();}catch(e){}
+  try{renderMini();renderPlayerIfOpen();refreshImportPanels();}catch(e){}
 }
-function importPanelHTML(){
-  var h='<form data-import-form><input class="import-url" type="url" inputmode="url" autocomplete="off" spellcheck="false" placeholder="Paste a direct audio URL, e.g. https://…/song.mp3" aria-label="Online music URL">'
-  +'<button type="submit" class="eq-btn solid">IMPORT &amp; PLAY</button></form>';
-  h+='<p class="eq-note">Direct audio file URLs only (MP3, WAV, FLAC, OGG, M4A, AAC, OPUS). Web page URLs are not playable. If the server sends no CORS headers, the track still plays directly, without EQ and visualizer.</p>';
-  h+='<p class="eq-note" data-import-status>'+esc(window.SONORA_IMPORT_STATUS||'')+'</p>';
+function importListHTML(){
+  var h='';
   if(!importTracks.length)h+='<p class="eq-note">No imported tracks yet.</p>';
   importTracks.forEach(function(it,i){
     var playing=S.playing.al==='__import__'&&S.playing.i===i;
     h+='<div class="local-row'+(playing?' playing':'')+'"><button type="button" class="nm" data-a="import-play" data-i="'+i+'" data-ref="__import__:'+i+'" style="text-align:left;background:none;border:none;color:inherit;font:inherit;cursor:pointer">'+esc(it.name)+' <span class="mn" data-import-dur="'+i+'">'+it.duration+'</span></button><span class="mn">'+(it.cors==='direct'?'DIRECT':'ONLINE')+'</span><button type="button" class="ibtn" style="width:30px;height:30px" data-a="import-remove" data-i="'+i+'" aria-label="Remove '+esc(it.name)+'">'+ic('x',13)+'</button></div>';
   });
   if(importTracks.length)h+='<div class="eq-actions"><button type="button" class="eq-btn" data-a="import-clear">CLEAR IMPORTED LIST</button></div>';
+  return h;
+}
+function importPanelHTML(){
+  var h='<form data-import-form><input class="import-url" type="url" inputmode="url" autocomplete="off" spellcheck="false" placeholder="Paste a direct audio URL, e.g. https://…/song.mp3" aria-label="Online music URL">'
+  +'<button type="submit" class="eq-btn solid">IMPORT &amp; PLAY</button></form>';
+  h+='<p class="eq-note">Direct audio file URLs only (MP3, WAV, FLAC, OGG, M4A, AAC, OPUS). Web page URLs are not playable. If the server sends no CORS headers, the track still plays directly, without EQ and visualizer.</p>';
+  h+='<p class="eq-note" data-import-status>'+esc(window.SONORA_IMPORT_STATUS||'')+'</p>';
+  h+='<div data-import-list>'+importListHTML()+'</div>';
   return h;
 }
 function filesSectionHTML(full){

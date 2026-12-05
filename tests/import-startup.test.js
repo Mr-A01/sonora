@@ -138,6 +138,32 @@ test('desktop staging copies the whole js directory, including the import helper
   assert.ok(stage.includes("'js'"), 'stage-desktop copies js/ wholesale');
 });
 
+test('import status and list refresh in place after playback starts or fails', () => {
+  const app = read('js/app.js');
+  /* Regression: after a successful import the panel kept showing both
+     "Loading imported track…" and "No imported tracks yet." because the
+     list is a render-time snapshot and nothing refreshed it. The list is
+     now a refreshable container, and playback start/failure refresh it. */
+  assert.ok(app.includes('function importListHTML('), 'import list markup is a separate helper');
+  assert.ok(app.includes("if(!importTracks.length)h+='<p class=\"eq-note\">No imported tracks yet.</p>';"), 'empty state is emitted only when the list is empty');
+  const panel = app.slice(app.indexOf('function importPanelHTML('), app.indexOf('function filesSectionHTML('));
+  assert.ok(panel.includes("data-import-list"), 'panel wraps the list in a refreshable container');
+  assert.ok(panel.includes('importListHTML()'), 'panel renders the list through the helper');
+  assert.ok(!panel.includes('No imported tracks yet.'), 'panel no longer bakes the empty state outside the refreshable list');
+  assert.ok(app.includes('function refreshImportPanels('), 'in-place panel refresh exists');
+  assert.ok(app.includes("$$('[data-import-list]')"), 'refresh re-renders every list container');
+  assert.ok(app.includes("$$('[data-import-status]')"), 'refresh re-syncs every status element');
+  const attempt = app.slice(app.indexOf('function attemptImportPlay('), app.indexOf('function playImport('));
+  assert.ok(attempt.includes("setImportStatus('')"), 'playback start clears the loading status');
+  assert.ok(attempt.includes('pr.then(function(){'), 'play() success is observed, not assumed');
+  assert.ok((attempt.match(/refreshImportPanels\(\);/g) || []).length >= 3, 'success, element-error and play-failure paths all refresh the panels');
+  assert.ok(!/[^a-zA-Z]render\(\);/.test(attempt), 'the play path refreshes in place instead of a full re-render (which would scroll to top and wipe the form)');
+  const remove = app.slice(app.indexOf('function removeImport('), app.indexOf('function importListHTML('));
+  assert.ok(remove.includes('refreshImportPanels()'), 'removing a track refreshes the panels');
+  const clear = app.slice(app.indexOf('function clearImports('), app.indexOf('function importListHTML('));
+  assert.ok(clear.includes('refreshImportPanels()'), 'clearing the list refreshes the panels');
+});
+
 test('Worker allowlist covers the Android and Windows WebView origins', () => {
   const config = read('cloud/worker/wrangler.jsonc');
   assert.ok(config.includes('http://tauri.localhost'), 'http tauri.localhost is allowlisted');
