@@ -702,6 +702,19 @@ risk Range/seek/local-file behaviour, and complicate recovery, for a
 feature the current queue does not need. Both decisions are deliberate
 deferrals, not omissions.
 
+Two elements, one graph (direct imports only): the player owns a
+second `HTMLAudioElement` that is never bound to the graph and never
+plays at the same time as the first. It exists only for imported
+URLs whose servers send no CORS headers: binding such a resource to
+a `MediaElementSource` would output silence, and the graph
+element's `crossOrigin="anonymous"` would fail the load outright.
+The active element is swapped (`audioEl` points at the graph
+element or the direct element; all transport, seek, volume, and
+progress code follows the swap), the visualizer skips the analyser
+when the direct element is active, and EQ settings do not apply to
+direct playback. This is not dual-deck playback: there is still
+one graph, one source at a time, and no crossfade.
+
 No loudness normalization is claimed: the manifest contract carries no
 LUFS values, so no per-track loudness is invented. A future backend field
 could feed a per-track gain; none exists today.
@@ -721,7 +734,7 @@ could feed a per-track gain; none exists today.
   64 KB, and malformed JSON is rejected. Import never touches unrelated
   state. No `aurora.*` storage keys are used anywhere.
 
-### 13.3 Local files
+### 13.3 Local files and direct imports
 
 User-chosen files are played through the same `HTMLAudioElement` via
 `URL.createObjectURL`, reusing seek/queue/shuffle/repeat. They live only
@@ -731,6 +744,19 @@ revoked on remove/clear; switching to a remote track keeps list URLs
 alive so the local list still plays. Unsupported extensions are rejected
 with a message; undecodable files surface the element error as a toast.
 No `decodeAudioData` is used for any track.
+
+Direct imports ("Import Online Music") paste a direct audio URL into
+the same player without waiting for the catalog. Validation is pure
+(`js/media-import.js`: absolute `http://`/`https://` only, specific
+rejection reasons, audio-extension check as a warning only) and a
+CORS probe (HEAD, 6 s timeout) picks the playback path: CORS-clean
+URLs use the graph element, others use the graph-less direct
+element with one retry from graph to direct on element error.
+Imports share the local-track rules: in memory only, never
+uploaded, never in the catalog, never persisted. The "Your files &
+imports" section renders on the home page, the music page, and a
+library tab regardless of catalog state, so a failed or slow
+catalog never gates local or imported playback.
 
 ### 13.4 Visualizer
 
@@ -784,7 +810,7 @@ fonts/images, `https:` manifest/media fetches and `blob:` media),
 and an empty `capabilities/default.json` (no fs/shell plugins).
 `scripts/stage-desktop.mjs` (Node, no bundler) copies only
 `index.html`, `css/`, `js/`, `icons/`, `manifest.webmanifest` and
-`sw.js` (15 files) into `desktop/dist`; the web root remains the single
+`sw.js` (16 files) into `desktop/dist`; the web root remains the single
 source of truth. Version `0.1.1`. The Tauri CLI is pinned to `2.13.0`
 (the first release with the `pacman` bundle target). CI builds five
 artifact families from one config: the native Arch package in a real
@@ -805,8 +831,15 @@ cargo generates one via the dispatch-only workflow (see OPERATIONS
 §15.8). The online catalog works in the desktop app through the
 scoped opaque-origin CORS exception in §2 (deployed); the desktop
 `Origin` header itself and catalog loading inside a real desktop
-build are still unverified, and the Windows and Android origins
-are unknown. See OPERATIONS §15.
+build are still unverified. The Android WebView origin is
+established from Tauri framework evidence as
+`http://tauri.localhost` and allowlisted in the Worker
+configuration, but live confirmation inside a real Android build
+is still pending, as is the Windows origin. The player renders
+without waiting for the catalog: font stylesheets load
+asynchronously, the manifest fetch is bounded (12 s timeout, one
+retry), and local files and direct imports are independent of
+catalog state (see OPERATIONS §15.10). See OPERATIONS §15.
 
 ### 13.7 Licensing assessment (Aurora / MusicBazi)
 

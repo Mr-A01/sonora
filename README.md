@@ -24,7 +24,16 @@ stored in Dropbox and published as a live catalog for the player.
   streaming — nothing is fully decoded into RAM.
 - **Local files** — play your own MP3/WAV/FLAC/OGG/M4A/AAC/OPUS files in
   the browser via object URLs. Never uploaded, never added to the
-  catalog, and the selection does not survive a restart.
+  catalog, and the selection does not survive a restart. The
+  "Your files & imports" section on the home, music, and library pages
+  works even when the live catalog fails to load.
+- **Import Online Music**: paste a direct audio file URL and play it
+  through the same player, independently of the live catalog. Only
+  `http://` and `https://` direct audio URLs are accepted; web page
+  URLs are not playable. Imports are never uploaded, never added to
+  the catalog, and do not survive a restart. If the server sends no
+  CORS headers, the track still plays directly, without EQ and the
+  visualizer. Validation helpers live in `js/media-import.js`.
 - **PWA** — installable app shell with offline support for the player
   UI (catalog and media still need a connection). See
   [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) §13.5.
@@ -129,6 +138,17 @@ but are not release signatures: uninstall a test-signed app
 before installing a release-key build, because Android updates
 require identical signatures. Physical-device testing is still
 the owner's step and has not been done from CI.
+
+Startup and catalog on Android: the app UI renders without waiting
+for the online catalog; the manifest fetch aborts after 12 seconds
+with one bounded retry, and a failed load shows a Retry button
+instead of a blank library. The Android WebView origin
+(`http://tauri.localhost`) is allowlisted on the Worker, but the
+fix takes effect only after the Worker is redeployed from the
+upstream main branch. To observe cold-start timing on a device,
+read `JSON.stringify(window.SONORA_BOOT)` in the WebView console:
+it reports milliseconds to first render and to catalog ready or
+error. See [`docs/OPERATIONS.md`](docs/OPERATIONS.md) §15.10.
 
 ### Arch Linux: native package
 

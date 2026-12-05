@@ -16,11 +16,89 @@ var S={page:'home',param:null,tab:null,
 
 /* ========== REAL AUDIO ENGINE ========== */
 /* Published tracks stream from Worker media URLs supplied by the live manifest. */
+/* ========== REAL AUDIO ENGINE ========== */
+/* Published tracks stream from Worker media URLs supplied by the live manifest. */
+/* Two audio elements share one player UI. The graph element is created
+   here as `audioEl` (the EQ/visualizer graph binds to it) and aliased as
+   `graphEl`; it is the only element used for catalog tracks, local files
+   and CORS-clean imports, and always sends crossOrigin="anonymous".
+   directEl is created lazily for imported URLs whose servers send no
+   CORS headers: a MediaElementSource graph would output silence for
+   such a resource, and crossOrigin="anonymous" would fail the load
+   outright, so directEl plays natively with no graph and no
+   crossOrigin. `audioEl` always points at the ACTIVE element, so every
+   existing control (play/pause/seek/volume/progress) follows a swap
+   automatically; EQ keeps its own reference to graphEl. */
 var audioEl=new Audio();
 /* Web Audio must receive CORS-approved media; set this before any remote src. */
 audioEl.crossOrigin="anonymous";
 audioEl.preload="metadata";
 audioEl.volume=0.85;
+var graphEl=audioEl;
+var directEl=null;
+var BOOT_T0=(typeof performance!=='undefined'&&performance.now)?performance.now():Date.now();
+window.SONORA_BOOT={scriptStart:BOOT_T0,firstRenderMs:null,catalogMs:null,catalogStatus:'pending'};
+function applyVolumeTo(el){try{el.volume=S.muted?0:S.volume;}catch(e){}}
+function onAudioLoadedMetadata(){
+  if(S.playing.al==='__local__'&&localTracks[S.playing.i]){
+    localTracks[S.playing.i].duration=fmtDur(audioEl.duration);
+    if(window.EQ&&EQ.refreshPanel)EQ.refreshPanel();
+  }else if(S.playing.al==='__import__'&&importTracks[S.playing.i]){
+    importTracks[S.playing.i].duration=fmtDur(audioEl.duration);
+    updateImportDurations();
+  }
+}
+function onAudioTimeUpdate(){
+  syncProgressUI();
+  if(Date.now()-lastPosSave>5000){lastPosSave=Date.now();saveState();}
+}
+function onAudioEnded(){nextTrack(true);}
+function onAudioPlay(){
+  S.playing.on=true;
+  try{renderMini();renderPlayerIfOpen();syncPlayingRows();}catch(e){}
+  if($('#player').classList.contains('open')&&!waveRaf)startWave();
+}
+function onAudioPause(){
+  if(!audioEl.ended){S.playing.on=false;try{renderMini();renderPlayerIfOpen();syncPlayingRows();}catch(e){}}
+  cancelAnimationFrame(waveRaf);waveRaf=0;
+}
+function bindAudioEvents(el){
+  if(!el||el._sonoraBound)return;
+  el._sonoraBound=true;
+  el.addEventListener('loadedmetadata',onAudioLoadedMetadata);
+  el.addEventListener('timeupdate',onAudioTimeUpdate);
+  el.addEventListener('ended',onAudioEnded);
+  el.addEventListener('play',onAudioPlay);
+  el.addEventListener('pause',onAudioPause);
+}
+function unbindAudioEvents(el){
+  if(!el||!el._sonoraBound)return;
+  el._sonoraBound=false;
+  el.removeEventListener('loadedmetadata',onAudioLoadedMetadata);
+  el.removeEventListener('timeupdate',onAudioTimeUpdate);
+  el.removeEventListener('ended',onAudioEnded);
+  el.removeEventListener('play',onAudioPlay);
+  el.removeEventListener('pause',onAudioPause);
+}
+function useGraphElement(){
+  if(audioEl===graphEl)return;
+  try{audioEl.pause();}catch(e){}
+  unbindAudioEvents(audioEl);
+  audioEl=graphEl;
+  bindAudioEvents(audioEl);
+  applyVolumeTo(audioEl);
+}
+function useDirectElement(){
+  if(!directEl){directEl=new Audio();directEl.preload="metadata";}
+  if(audioEl===directEl)return;
+  try{audioEl.pause();}catch(e){}
+  unbindAudioEvents(audioEl);
+  audioEl=directEl;
+  bindAudioEvents(audioEl);
+  applyVolumeTo(audioEl);
+  try{var rate=(window.EQ&&EQ.getSettings)?EQ.getSettings().rate:1;directEl.playbackRate=rate||1;}catch(e){}
+}
+bindAudioEvents(audioEl);
 
 /* ========== LOCAL AUDIO FILES (in-memory only) ==========
    Files chosen by the user are played through the SAME audio
@@ -60,8 +138,11 @@ function addLocalFiles(fileList){
 function playLocal(idx){
   if(idx<0||idx>=localTracks.length)return;
   var lt=localTracks[idx];
+  useGraphElement(); /* local files are same-origin object URLs: graph path */
+  var localEl=audioEl;
   S.playing={al:'__local__',i:idx,t:0,on:false,ctx:'local'};
   try{audioEl.onerror=function(){
+    if(audioEl!==localEl)return; /* stale element after a swap: ignore */
     S.playing.on=false;
     console.error('local audio element error',{code:audioEl.error&&audioEl.error.code,message:audioEl.error&&audioEl.error.message,src:audioEl.currentSrc||audioEl.src});
     toast('Could not play this file in this browser: '+lt.name);
@@ -99,7 +180,7 @@ function clearLocal(){
   try{renderMini();renderPlayerIfOpen();}catch(e){}
 }
 function localPanelHTML(){
-  var h='<div class="local-drop" id="localDrop">Drop audio files here, or <label style="color:var(--acc);cursor:pointer;text-decoration:underline">choose files<input id="localFileInput" type="file" accept=".mp3,.wav,.flac,.ogg,.m4a,.aac,.opus,audio/*" multiple hidden></label></div>';
+  var h='<div class="local-drop">Drop audio files here, or <label style="color:var(--acc);cursor:pointer;text-decoration:underline">choose files<input class="localFileInput" type="file" accept=".mp3,.wav,.flac,.ogg,.m4a,.aac,.opus,audio/*" multiple hidden></label></div>';
   h+='<p class="eq-note" style="margin:8px 0">Local files play in this browser only, are never uploaded, and do not survive a restart. MP3, WAV, FLAC, OGG, M4A, AAC, OPUS where the browser can decode them.</p>';
   if(!localTracks.length)h+='<p class="eq-note">No local files yet.</p>';
   localTracks.forEach(function(lt,i){
@@ -110,12 +191,136 @@ function localPanelHTML(){
   return h;
 }
 window.LocalFiles={add:addLocalFiles,play:playLocal,remove:removeLocal,clear:clearLocal,panelHTML:localPanelHTML,get tracks(){return localTracks;}};
-audioEl.addEventListener('loadedmetadata',function(){
-  if(S.playing.al==='__local__'&&localTracks[S.playing.i]){
-    localTracks[S.playing.i].duration=fmtDur(audioEl.duration);
-    if(window.EQ&&EQ.refreshPanel)EQ.refreshPanel();
+/* ========== IMPORTED ONLINE TRACKS (independent of the catalog) ==========
+   A pasted direct audio URL plays through the SAME player controls as
+   catalog and local tracks, without waiting for the manifest. Imports
+   are never uploaded, never added to the cloud catalog, never
+   persisted, and never gate on library initialization. A server that
+   sends CORS headers plays through the Audio Studio graph (EQ +
+   visualizer); a server that sends none plays through the direct
+   element (no EQ/visualizer) so playback still works. */
+var importTracks=[];
+var IMPORT_PROBE_TIMEOUT_MS=6000;
+function probeImportUrl(url){
+  if(!window.fetch)return Promise.resolve('unknown');
+  var ctrl=null,timer=null;
+  try{ctrl=new AbortController();timer=setTimeout(function(){try{ctrl.abort();}catch(e){}},IMPORT_PROBE_TIMEOUT_MS);}catch(e){}
+  var opts={method:'HEAD',mode:'cors',cache:'no-store'};
+  if(ctrl)opts.signal=ctrl.signal;
+  return fetch(url,opts).then(function(){if(timer)clearTimeout(timer);return 'clean';}).catch(function(err){
+    if(timer)clearTimeout(timer);
+    if(err&&err.name==='AbortError')return 'unknown';
+    return 'blocked';
+  });
+}
+function setImportStatus(msg){
+  window.SONORA_IMPORT_STATUS=msg||'';
+  try{$$('[data-import-status]').forEach(function(n){n.textContent=msg||'';});}catch(e){}
+}
+function updateImportDurations(){
+  try{$$('[data-import-dur]').forEach(function(n){var i=+n.getAttribute('data-import-dur');if(importTracks[i])n.textContent=importTracks[i].duration||'0:00';});}catch(e){}
+}
+function attemptImportPlay(it,useDirect,triedFallback){
+  if(useDirect)useDirectElement();else useGraphElement();
+  var el=audioEl;
+  it.cors=useDirect?'direct':'online';
+  el.onerror=function(){
+    if(audioEl!==el)return; /* stale element after a swap: ignore */
+    var mediaError=el.error;
+    if(!useDirect&&!triedFallback){
+      /* The CORS-clean assumption was wrong: retry once direct. */
+      attemptImportPlay(it,true,true);
+      return;
+    }
+    S.playing.on=false;
+    console.error('import audio element error',{code:mediaError&&mediaError.code,message:mediaError&&mediaError.message,src:el.currentSrc||el.src});
+    setImportStatus('Could not play this URL. The server may not serve a playable audio file, or the connection failed.');
+    toast('Could not play this imported URL.');
+    try{renderMini();renderPlayerIfOpen();syncPlayingRows();}catch(e){}
+  };
+  try{el.src=it.url;el.currentTime=0;}catch(e){}
+  if(window.EQ&&EQ.applyRate&&el===graphEl)EQ.applyRate();
+  var pr=el.play();
+  if(pr&&pr.catch)pr.catch(function(err){
+    if(audioEl!==el)return;
+    if(!useDirect&&!triedFallback){attemptImportPlay(it,true,true);return;}
+    S.playing.on=false;
+    console.warn('import play failed',err);
+    setImportStatus('Could not start playback for this URL.');
+    toast('Could not start this imported track.');
+    try{renderMini();renderPlayerIfOpen();syncPlayingRows();}catch(e){}
+  });
+  try{renderMini();renderPlayerIfOpen();syncPlayingRows();}catch(e){}
+}
+function playImport(idx,opts){
+  opts=opts||{};
+  if(idx<0||idx>=importTracks.length)return;
+  var it=importTracks[idx];
+  S.playing={al:'__import__',i:idx,t:0,on:false,ctx:'import'};
+  setImportStatus('Loading imported track…');
+  var probe=opts.probe||probeImportUrl(it.url);
+  probe.then(function(kind){
+    if(kind==='blocked')attemptImportPlay(it,true,false);
+    else attemptImportPlay(it,false,false);
+  }).catch(function(){attemptImportPlay(it,false,false);});
+  try{renderMini();renderPlayerIfOpen();syncPlayingRows();}catch(e){}
+}
+function removeImport(idx){
+  if(idx<0||idx>=importTracks.length)return;
+  var wasPlaying=S.playing.al==='__import__'&&S.playing.i===idx;
+  importTracks.splice(idx,1);
+  if(wasPlaying){try{audioEl.pause();}catch(e){}S.playing={al:null,i:0,t:0,on:false,ctx:null};}
+  else if(S.playing.al==='__import__'&&S.playing.i>idx)S.playing.i--;
+  try{renderMini();renderPlayerIfOpen();}catch(e){}
+}
+function clearImports(){
+  if(S.playing.al==='__import__'){try{audioEl.pause();}catch(e){}S.playing={al:null,i:0,t:0,on:false,ctx:null};}
+  importTracks.length=0;
+  try{renderMini();renderPlayerIfOpen();}catch(e){}
+}
+function importPanelHTML(){
+  var h='<form data-import-form><input class="import-url" type="url" inputmode="url" autocomplete="off" spellcheck="false" placeholder="Paste a direct audio URL, e.g. https://…/song.mp3" aria-label="Online music URL">'
+  +'<button type="submit" class="eq-btn solid">IMPORT &amp; PLAY</button></form>';
+  h+='<p class="eq-note">Direct audio file URLs only (MP3, WAV, FLAC, OGG, M4A, AAC, OPUS). Web page URLs are not playable. If the server sends no CORS headers, the track still plays directly, without EQ and visualizer.</p>';
+  h+='<p class="eq-note" data-import-status>'+esc(window.SONORA_IMPORT_STATUS||'')+'</p>';
+  if(!importTracks.length)h+='<p class="eq-note">No imported tracks yet.</p>';
+  importTracks.forEach(function(it,i){
+    var playing=S.playing.al==='__import__'&&S.playing.i===i;
+    h+='<div class="local-row'+(playing?' playing':'')+'"><button type="button" class="nm" data-a="import-play" data-i="'+i+'" data-ref="__import__:'+i+'" style="text-align:left;background:none;border:none;color:inherit;font:inherit;cursor:pointer">'+esc(it.name)+' <span class="mn" data-import-dur="'+i+'">'+it.duration+'</span></button><span class="mn">'+(it.cors==='direct'?'DIRECT':'ONLINE')+'</span><button type="button" class="ibtn" style="width:30px;height:30px" data-a="import-remove" data-i="'+i+'" aria-label="Remove '+esc(it.name)+'">'+ic('x',13)+'</button></div>';
+  });
+  if(importTracks.length)h+='<div class="eq-actions"><button type="button" class="eq-btn" data-a="import-clear">CLEAR IMPORTED LIST</button></div>';
+  return h;
+}
+function filesSectionHTML(full){
+  var inner='<div class="sec-t"><div><h2>Your files &amp; imports</h2></div></div>'
+  +'<p class="it" style="max-width:560px">Play audio from this device, or import a track from a direct online URL. Both work even when the live catalog is unavailable, and nothing here is uploaded.</p>'
+  +'<div class="files-grid"><div><div class="mn" style="margin-bottom:10px">LOCAL FILES — THIS DEVICE ONLY</div>'+localPanelHTML()+'</div>'
+  +'<div><div class="mn" style="margin-bottom:10px">IMPORT ONLINE MUSIC</div>'+importPanelHTML()+'</div></div>';
+  if(full===false)return inner;
+  return '<section class="sec"><div class="wrap">'+inner+'</div></section>';
+}
+function handleImportSubmit(form){
+  var input=form.querySelector('.import-url');
+  var raw=input?input.value:'';
+  var v=(window.SonoraImport&&SonoraImport.validateImportUrl)?SonoraImport.validateImportUrl(raw):{ok:false,reason:'not-a-url'};
+  if(!v.ok){
+    var reasons={empty:'Paste an online music URL first.','too-long':'That URL is too long to import.','not-a-url':'That does not look like a valid URL.','bad-scheme':'Only http:// and https:// URLs can be imported.','no-host':'That URL has no host name.'};
+    var msg=reasons[v.reason]||'That URL cannot be imported.';
+    setImportStatus(msg);
+    toast('Import failed: '+msg);
+    return;
   }
-});
+  var url=v.url;
+  var name=(window.SonoraImport&&SonoraImport.importTitleFromUrl)?SonoraImport.importTitleFromUrl(url):'Imported track';
+  var hasExt=(window.SonoraImport&&SonoraImport.hasAudioExtension)?SonoraImport.hasAudioExtension(url):true;
+  setImportStatus(hasExt?'Checking the URL…':'Checking the URL… (no audio extension: playback will confirm whether it is playable.)');
+  for(var i=0;i<importTracks.length;i++){
+    if(importTracks[i].url===url){playImport(i);return;}
+  }
+  importTracks.push({id:'import-'+Date.now().toString(36)+'-'+Math.floor(Math.random()*1e6),name:name,url:url,duration:'0:00',cors:'unknown'});
+  playImport(importTracks.length-1);
+}
+window.SonoraImports={play:playImport,remove:removeImport,clear:clearImports,panelHTML:importPanelHTML,get tracks(){return importTracks;}};
 
 
 function trackMeta(alId,idx){
@@ -278,15 +483,34 @@ function mergeManifestTrack(t){
   /* no cover declared → extract ID3 tags + embedded art from the mp3 */
   if(!t.cover){try{ensureId3(alKey,idx);}catch(e){}}
 }
+/* The manifest fetch never blocks first paint: the UI renders from the
+   boot sequence before this runs, and a slow or failing network shows a
+   loading/error state with a Retry button instead of hanging. One
+   bounded retry covers transient failures; each attempt aborts after
+   MANIFEST_TIMEOUT_MS so a hung connection cannot stall the catalog
+   forever. Local files and imports never wait on this. */
+var MANIFEST_TIMEOUT_MS=12000;
+var manifestAttempts=0;
 function loadManifest(){
   if(!window.fetch)return;
   window.SONORA_CATALOG_STATUS='loading';
+  window.SONORA_CATALOG_ERROR=false;
+  window.SONORA_BOOT.catalogStatus='loading';
+  manifestAttempts=0;
+  fetchManifestAttempt();
+}
+function fetchManifestAttempt(){
+  manifestAttempts++;
   /* Production catalog only: no bundled demo or static fallback. */
   var remote=window.SONORA_API?String(window.SONORA_API).replace(/\/$/,'')+'/api/manifest.json':null;
   var url=remote;
-  fetch(url)
+  var ctrl=null,timer=null;
+  try{ctrl=new AbortController();timer=setTimeout(function(){try{ctrl.abort();}catch(e){}},MANIFEST_TIMEOUT_MS);}catch(e){}
+  var opts={};if(ctrl)opts.signal=ctrl.signal;
+  fetch(url,opts)
     .then(function(r){if(!r.ok)throw new Error('manifest '+r.status);return r.json();})
     .then(function(d){
+      if(timer)clearTimeout(timer);
       if(!d||!Array.isArray(d.tracks))throw new Error('Invalid production manifest');
       for(var i=0;i<d.tracks.length;i++){
         try{
@@ -298,14 +522,21 @@ function loadManifest(){
       }
       window.SONORA_CATALOG_STATUS='ready';
       window.SONORA_CATALOG_ERROR=false;
+      window.SONORA_BOOT.catalogStatus='ready';
+      window.SONORA_BOOT.catalogMs=Math.round(((typeof performance!=='undefined'&&performance.now)?performance.now():Date.now())-BOOT_T0);
       try{render();}catch(e){}
     })
     .catch(function(){
+      if(timer)clearTimeout(timer);
+      if(manifestAttempts<2){setTimeout(fetchManifestAttempt,1500);return;}
       window.SONORA_CATALOG_STATUS='error';
       window.SONORA_CATALOG_ERROR=true;
+      window.SONORA_BOOT.catalogStatus='error';
+      window.SONORA_BOOT.catalogMs=Math.round(((typeof performance!=='undefined'&&performance.now)?performance.now():Date.now())-BOOT_T0);
       try{render();}catch(e){}
     });
 }
+function retryCatalog(){loadManifest();try{render();}catch(e){}}
 function verifyCover(url){
   /* HEAD the declared cover; if it 404s drop it so coverFor() falls back to ID3 art */
   if(!window.fetch)return;
@@ -396,13 +627,8 @@ function syncProgressUI(){
   var tot=document.getElementById("pDur");if(tot&&audioEl.duration&&isFinite(audioEl.duration))tot.textContent=fmt(Math.floor(audioEl.duration));
 }
 var lastPosSave=0;
-audioEl.addEventListener("timeupdate",function(){
-  syncProgressUI();
-  if(Date.now()-lastPosSave>5000){lastPosSave=Date.now();saveState();} /* position every 5s */
-});
-audioEl.addEventListener("ended",function(){nextTrack(true);});
-audioEl.addEventListener("play",function(){S.playing.on=true;try{renderMini();renderPlayerIfOpen();syncPlayingRows();}catch(e){}});
-audioEl.addEventListener("pause",function(){if(!audioEl.ended){S.playing.on=false;try{renderMini();renderPlayerIfOpen();syncPlayingRows();}catch(e){}}});
+/* Core audio events are bound by bindAudioEvents() so the active element
+   (graph or direct) always drives progress, end-of-track and play state. */
 
 function bindVolTrack(){
   var el=document.getElementById('volTrack');if(!el||el._wired)return;
@@ -469,6 +695,8 @@ function ic(n,s){s=s||18;var P={
 function nowTrack(){if(!S.playing.al)return null;
   if(S.playing.al==='__local__'){var lt=localTracks[S.playing.i];if(!lt)return null;
     return {al:{id:'__local__',t:'Local files',a:'__local__',img:IMG.ORB,tracks:[]},i:S.playing.i,id:lt.id,t:lt.name,d:lt.duration||'0:00',local:true};}
+  if(S.playing.al==='__import__'){var it=importTracks[S.playing.i];if(!it)return null;
+    return {al:{id:'__import__',t:'Imported',a:'__import__',img:IMG.ORB,tracks:[]},i:S.playing.i,id:it.id,t:it.name,d:it.duration||'0:00',local:true,imported:true};}
   var al=album(S.playing.al);var tr=al.tracks[S.playing.i]||{id:'',t:'',d:'0:00'};return {al:al,i:S.playing.i,id:tr.id,t:tr.t,d:tr.d};}
 
 function setVolume(v){
@@ -556,7 +784,10 @@ function play(alId,idx,ctx){
   var url=trackAudioUrl(alId,S.playing.i);
   if(!url){S.playing.on=false;toast('This track has no published media URL.');return;}
   try{url=new URL(url,window.location.href).href;}catch(e){}
+  useGraphElement(); /* catalog media is CORS-approved: graph path */
+  var playEl=audioEl;
   audioEl.onerror=function(){
+    if(audioEl!==playEl)return; /* stale element after a swap: ignore */
     S.playing.on=false;
     var mediaError=audioEl.error;
     console.error('audio element error',{code:mediaError&&mediaError.code,message:mediaError&&mediaError.message,src:audioEl.currentSrc||audioEl.src});
@@ -595,6 +826,14 @@ function nextTrack(fromEnded){
     else{ni=S.playing.i+1;if(ni>=n){if(S.repeat==='all'||!fromEnded)ni=0;else{S.playing.on=false;try{audioEl.pause();}catch(e){}renderMini();renderPlayerIfOpen();return;}}}
     playLocal(ni);return;
   }
+  if(S.playing.al==='__import__'){
+    if(fromEnded&&S.repeat==='one'){try{audioEl.currentTime=0;}catch(e){}audioEl.play().catch(function(err){console.warn('repeat playback failed',err);});renderMini();renderPlayerIfOpen();return;}
+    var m=importTracks.length;if(!m)return;
+    var mi;
+    if(S.shuffle){mi=m<=1?0:Math.floor(Math.random()*m);if(m>1&&mi===S.playing.i)mi=(mi+1)%m;}
+    else{mi=S.playing.i+1;if(mi>=m){if(S.repeat==='all'||!fromEnded)mi=0;else{S.playing.on=false;try{audioEl.pause();}catch(e){}renderMini();renderPlayerIfOpen();return;}}}
+    playImport(mi);return;
+  }
   if(!S.playing.al)return;
   if(fromEnded&&S.repeat==='one'){try{audioEl.currentTime=0;}catch(e){}audioEl.play().catch(function(err){console.warn('repeat playback failed',err);});renderMini();renderPlayerIfOpen();return;}
   if(S.queue.length){playRef(S.queue.shift());return;}
@@ -617,6 +856,10 @@ function prevTrack(){
   if(S.playing.al==='__local__'){
     if(audioEl.currentTime>3){try{audioEl.currentTime=0;}catch(e){}S.playing.t=0;syncProgressUI();return;}
     playLocal((S.playing.i-1+localTracks.length)%Math.max(1,localTracks.length));return;
+  }
+  if(S.playing.al==='__import__'){
+    if(audioEl.currentTime>3){try{audioEl.currentTime=0;}catch(e){}S.playing.t=0;syncProgressUI();return;}
+    playImport((S.playing.i-1+importTracks.length)%Math.max(1,importTracks.length));return;
   }
   if(!S.playing.al)return;
   if(audioEl.currentTime>3){try{audioEl.currentTime=0;}catch(e){}S.playing.t=0;syncProgressUI();return;}
@@ -676,11 +919,12 @@ function pgHome(){
  +'<p class="sub">A focused music library. Only releases published to the live catalog appear here.</p>'
  +'<div class="ctas"><button class="btn solid" data-a="nav" data-p="music">Browse music</button></div>'
  +'</div></section>';
+ h+=filesSectionHTML();
  h+='<section class="sec"><div class="wrap">'+railHead('01','Published releases');
  if(ALBUMS.length){
   h+='<div class="mgrid">'+ALBUMS.map(function(al,i){return albumCard(al,i%3===0?'c3':'c2');}).join('')+'</div>';
  }else{
-  h+='<p class="it" style="color:var(--mut);padding:36px 0">'+(window.SONORA_CATALOG_ERROR?'The live catalog is temporarily unavailable. Please try again later.':(window.SONORA_CATALOG_STATUS==='loading'?'Loading published music…':'No published tracks yet.'))+'</p>';
+  h+='<p class="it" style="color:var(--mut);padding:36px 0">'+(window.SONORA_CATALOG_ERROR?'The live catalog is temporarily unavailable. <button class="btn" data-a="catalog-retry" style="margin-top:12px">Retry</button>':(window.SONORA_CATALOG_STATUS==='loading'?'Loading published music…':'No published tracks yet.'))+'</p>';
  }
  h+='</div></section>';
  if(tracks.length){
@@ -699,9 +943,10 @@ function pgMusic(){
    h+='<section class="sec" style="padding-top:24px"><div class="wrap">'+railHead('01','Available tracks')+tracks.map(function(x){return trackRow(x.al,x.i,true);}).join('')+'</div></section>';
   }
  }else{
-  h+='<p class="it" style="color:var(--mut);padding:36px 0">'+(window.SONORA_CATALOG_ERROR?'The live catalog is temporarily unavailable. Please try again later.':(window.SONORA_CATALOG_STATUS==='loading'?'Loading published music…':'No published tracks yet.'))+'</p>';
+  h+='<p class="it" style="color:var(--mut);padding:36px 0">'+(window.SONORA_CATALOG_ERROR?'The live catalog is temporarily unavailable. <button class="btn" data-a="catalog-retry" style="margin-top:12px">Retry</button>':(window.SONORA_CATALOG_STATUS==='loading'?'Loading published music…':'No published tracks yet.'))+'</p>';
  }
  h+='</div>';
+ h+=filesSectionHTML();
  return h;
 }
 function pgAlbum(id){
@@ -720,8 +965,10 @@ function pgAlbum(id){
 function pgLibrary(){
  var tab=S.libTab||'liked';
  var h='<div class="wrap" style="padding-top:110px"><span class="mn"><span class="ac">YOUR LIBRARY</span></span><h1 class="serif" style="font-size:clamp(36px,5vw,64px);font-weight:400;margin-top:10px">Your library.</h1></div>';
- h+='<section class="sec" style="padding-top:26px"><div class="wrap"><div class="chips" style="margin-bottom:34px"><button class="chip '+(tab==='liked'?'on':'')+'" data-a="libtab" data-v="liked">Liked tracks</button><button class="chip '+(tab==='albums'?'on':'')+'" data-a="libtab" data-v="albums">Saved releases</button><button class="chip '+(tab==='hist'?'on':'')+'" data-a="libtab" data-v="hist">History</button></div>';
- if(tab==='liked'){
+ h+='<section class="sec" style="padding-top:26px"><div class="wrap"><div class="chips" style="margin-bottom:34px"><button class="chip '+(tab==='liked'?'on':'')+'" data-a="libtab" data-v="liked">Liked tracks</button><button class="chip '+(tab==='albums'?'on':'')+'" data-a="libtab" data-v="albums">Saved releases</button><button class="chip '+(tab==='hist'?'on':'')+'" data-a="libtab" data-v="hist">History</button><button class="chip '+(tab==='files'?'on':'')+'" data-a="libtab" data-v="files">Files &amp; imports</button></div>';
+ if(tab==='files'){
+  h+=filesSectionHTML(false);
+ }else if(tab==='liked'){
   var liked=Object.keys(S.likes||{}).filter(function(k){return S.likes[k]&&!!trackRef(k).id;});
   h+=liked.length?liked.map(function(ref){var tr=trackRef(ref);return trackRow(tr.al,tr.i,true);}).join(''):'<p class="it" style="color:var(--mut);padding:36px 0">No liked tracks yet.</p>';
  }else if(tab==='albums'){
@@ -860,7 +1107,10 @@ function startWave(){
   /* Static: one frame, no loop. The last animated frame stays on
      the canvas when playback pauses after at least one frame. */
   if(decision==='static'){drawStatic(ctx2,w,h,acc);waveRaf=0;return;}
-  if(!analyser&&window.EQ&&EQ.analyser){try{analyser=EQ.analyser;adata=new Uint8Array(analyser.frequencyBinCount);fdata=new Uint8Array(analyser.frequencyBinCount);}catch(e){analyser=null;}}
+  if(!analyser&&window.EQ&&EQ.analyser&&audioEl!==directEl){try{analyser=EQ.analyser;adata=new Uint8Array(analyser.frequencyBinCount);fdata=new Uint8Array(analyser.frequencyBinCount);}catch(e){analyser=null;}}
+  /* Direct imports bypass the graph (no CORS headers): the analyser is
+     bound to the graph element and would read stale zeros, so the
+     draw functions fall back to synthetic motion when analyser is null. */
   frameNo++;
   var skip=(v.quality==='low'&&frameNo%2===0);
   if(!skip){
@@ -929,10 +1179,8 @@ function startWave(){
 document.addEventListener('visibilitychange',function(){
   if(!document.hidden&&S.playing.on&&$('#player').classList.contains('open')&&!waveRaf)startWave();
 });
-audioEl.addEventListener('play',function(){if($('#player').classList.contains('open')&&!waveRaf)startWave();});
-/* Pausing stops the loop at once: the last drawn frame stays on
-   the canvas. The play listener above restarts the single loop. */
-audioEl.addEventListener('pause',function(){cancelAnimationFrame(waveRaf);waveRaf=0;});
+/* Play/pause listeners (wave start/stop) live in the shared audio-event
+   set bound by bindAudioEvents(), so they follow the active element. */
 /* SEARCH */
 function openSearch(){
  var ov=$('#searchOv');ov.classList.add('open');
@@ -1023,6 +1271,10 @@ document.addEventListener('click',function(e){
   case 'local-play':playLocal(+t.getAttribute('data-i'));break;
   case 'local-remove':removeLocal(+t.getAttribute('data-i'));break;
   case 'local-clear':clearLocal();toast('Local list cleared');break;
+  case 'catalog-retry':retryCatalog();break;
+  case 'import-play':playImport(+t.getAttribute('data-i'));break;
+  case 'import-remove':removeImport(+t.getAttribute('data-i'));break;
+  case 'import-clear':clearImports();toast('Imported list cleared');break;
   case 'reset-app':
     if(confirm('Reset SONORA? This clears likes, library, history, EQ presets and player state.')){clearState();location.reload();}
     break;
@@ -1100,9 +1352,17 @@ document.addEventListener('drop',function(e){
   e.preventDefault();
   addLocalFiles(e.dataTransfer.files);
 });
+document.addEventListener('submit',function(e){
+  var form=e.target&&e.target.closest?e.target.closest('[data-import-form]'):null;
+  if(!form)return;
+  e.preventDefault();
+  handleImportSubmit(form);
+});
 document.addEventListener('change',function(e){
-  if(e.target&&e.target.id==='localFileInput'&&e.target.files)addLocalFiles(e.target.files);
+  /* class-based: the file input appears in every files section instance */
+  if(e.target&&e.target.classList&&e.target.classList.contains('localFileInput')&&e.target.files)addLocalFiles(e.target.files);
 });
 loadManifest();
 render();
+if(window.SONORA_BOOT.firstRenderMs===null)window.SONORA_BOOT.firstRenderMs=Math.round(((typeof performance!=='undefined'&&performance.now)?performance.now():Date.now())-BOOT_T0);
 renderMini(); /* show restored (paused) track from sonora-state-v2 */

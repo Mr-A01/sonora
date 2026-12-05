@@ -565,12 +565,16 @@ null` preflight was verified live (HTTP 204 +
 headers). The webhook, signed-preview, health, and OAuth routes never
 get null-origin headers.
 
-What is still unverified: the real `Origin` header sent by the desktop
-build has never been observed, and the catalog has not yet been seen
-loading inside the desktop app on Arch. Do not claim the online
-catalog works in the desktop app until it has been verified in a real
-build on the target machine. Local-file playback and the full EQ/DSP
-engine are unaffected — they never touch the network.
+What is still unverified: the real `Origin` header sent by the
+desktop build has never been observed, and the catalog has not yet
+been seen loading inside the desktop app on Arch. Do not claim the
+online catalog works in the desktop app until it has been verified
+in a real build on the target machine. The Android origin above is
+established from framework and configuration evidence, but live
+confirmation inside a real Android build (catalog loads, a track
+plays) is still the owner's retest. Local-file playback and the
+full EQ/DSP engine are unaffected, since they never touch the
+network.
 
 Origin-observation checklist (owner step, one per platform; no
 Worker code changes are authorized for this; observation only,
@@ -586,11 +590,15 @@ based on observed values):
 3. Record whether the catalog loaded, and whether a track played
    with seeking. If the catalog did not load, record the exact
    response status and whether CORS headers were present.
-4. Windows (WebView2/Chromium) and Android (system WebView) origins
-   are UNKNOWN and must not be assumed to equal `tauri://localhost`
-   or `null`. Until each platform's value is observed and recorded
-   in this section, the online catalog on that platform is
-   unverified, even if another platform already works.
+4. The Windows (WebView2/Chromium) origin is UNKNOWN and must not
+   be assumed to equal `tauri://localhost` or `null`. The Android
+   origin is established from Tauri framework evidence as
+   `http://tauri.localhost` (see the paragraph above), but the
+   exact header from a real Android build has still not been
+   observed in a request: record it on the retest. Until each
+   platform's catalog loading is confirmed inside a real build,
+   that platform's online catalog stays unverified, even if
+   another platform already works.
 
 Why the earlier AppImage failed: it bundled core GStreamer libraries
 without the plugin modules and rewrote the plugin search path, so
@@ -603,6 +611,25 @@ resolve normally. The AppImage target is now built again, with
 the job if any GStreamer runtime library is bundled (see §15.5).
 The DEB target likewise declares the host runtime as package
 dependencies instead of bundling it.
+
+Android origin, established from framework evidence: Tauri v2
+serves the app from `http://tauri.localhost` on Android and
+Windows (system WebViews cannot serve custom schemes), so the
+Android app sends `Origin: http://tauri.localhost`, which was not
+in `ALLOWED_ORIGINS` and the manifest fetch was CORS-blocked,
+leaving the library empty while the website worked. Both
+`http://tauri.localhost` and the opt-in `https://tauri.localhost`
+variant are now allowlisted in `cloud/worker/wrangler.jsonc`
+alongside `tauri://localhost`; the allowlist check stays an exact
+match and no other origin gains access. This is code and framework
+evidence, not a live observation: the exact `Origin` header from a
+real Android build has still not been observed in a request, and
+catalog loading inside the Android app is confirmed only by the
+owner's retest. IMPORTANT: the Worker reads `ALLOWED_ORIGINS`
+from its deployed configuration, so the Android fix takes effect
+only after a production redeploy from the upstream main branch
+(see §5); deploying the fork or merging the branch alone does
+not change the live Worker.
 
 ### 15.3 Prerequisites (build machine)
 
@@ -895,6 +922,14 @@ record whether it installs and launches, whether the catalog
 loads (record the observed origin per §15.2), and whether local
 and remote playback and seeking work.
 
+Android startup and independence fixes (December 2026, on the
+distribution branch): the player renders without waiting for the
+online catalog, the manifest fetch is bounded (12 s timeout, one
+retry, Retry button on failure), and the "Your files & imports"
+section, local playback, and direct online import work even when
+the catalog is empty or failed. See §15.10 for the behavior, the
+limits, and the observation marks.
+
 ### 15.8 Cargo.lock and build determinism
 
 There is no `Cargo.lock` in the repository until real cargo
@@ -940,6 +975,75 @@ diagnosed defect and not as fixed work:
 Do not describe this concern as resolved, improved, or explained
 until steps 1-3 are recorded. Do not add speculative
 optimizations in its name.
+
+### 15.10 Android startup, offline independence, and direct import
+
+Real-device report (December 2026, ARM64 APK from the distribution
+branch): a multi-minute black screen before the UI appeared, and an
+empty online library while the website worked. Both root causes
+were found in code, not assumed:
+
+1. Startup: `index.html` loaded eight font stylesheets from a CDN
+   as render-blocking links. Browsers block first paint and body
+   script execution on pending stylesheets, and the intro overlay
+   is dismissed only by script, so a slow or unreachable CDN left
+   a black screen for minutes. The font links now load
+   asynchronously (`media="print"` with an `onload` swap to
+   `all`, plus a `noscript` fallback) and the fonts themselves
+   are unchanged. The service worker was checked and is not a
+   cause: it registers on window `load` and never caches API or
+   media responses.
+2. Empty library: the Android WebView origin
+   `http://tauri.localhost` was missing from the Worker
+   `ALLOWED_ORIGINS` (see §15.2). The fix is the allowlist
+   change only; no `corsHeaders()` logic changed, and website
+   behavior is unchanged.
+
+Behavior after the fix:
+
+- Boot order: local CSS and scripts load, the UI renders, then
+  the manifest fetch runs asynchronously. The manifest fetch
+  aborts after 12 seconds (`MANIFEST_TIMEOUT_MS` in `js/app.js`)
+  and retries once after 1.5 seconds; after that the catalog
+  shows an error state with a working Retry button. The player,
+  local playback, and import never wait on the catalog.
+- "Your files & imports" appears on the home page, the music
+  page, and a Files & imports tab on the library page, in all
+  cases regardless of catalog state. Local files use the system
+  picker or drag and drop, play through the existing engine
+  with EQ and visualizer, and are never uploaded or persisted.
+- Import Online Music: paste a direct audio URL. Validation
+  (`js/media-import.js`, unit-tested without a browser) accepts
+  absolute `http://` and `https://` URLs only and rejects empty,
+  overlong, non-URL, wrong-scheme, and hostless input with a
+  specific message. A missing audio extension is a warning, not
+  a rejection. A CORS probe (HEAD, 6 s timeout) decides the
+  playback path: a CORS-clean URL plays through the Audio
+  Studio graph; a URL whose server sends no CORS headers plays
+  through a second, graph-less audio element so playback still
+  works. If the graph path errors, the player retries once
+  through the direct element. Imports are never uploaded, never
+  added to the catalog, and never persisted.
+- Limits, stated honestly: direct imports have no EQ, no
+  visualizer (the visualizer draws synthetic motion instead of
+  reading stale analyser data), and playback rate follows the
+  EQ rate setting only as a best effort. Web page URLs are not
+  playable; no server-side fetching of arbitrary URLs exists.
+  Imported durations fill in from media metadata after load.
+- Observation: `window.SONORA_BOOT` exposes `firstRenderMs`,
+  `catalogMs`, and `catalogStatus` (ready, error, or loading),
+  measured from script start. On a device, read
+  `JSON.stringify(window.SONORA_BOOT)` in the WebView console.
+  No device timing is claimed from CI or from this repository:
+  cold-start measurement on a real device remains the owner's
+  step, and the multi-minute black screen is confirmed fixed
+  only by that retest.
+- Tests: `tests/import-startup.test.js` covers URL validation,
+  titles, extension warnings, non-blocking fonts, the bounded
+  manifest fetch, section independence, the dual-element
+  fallback, and the allowlist. The full frontend suite and the
+  full Worker suite run in CI; the Worker dry-run build needs
+  wrangler and does not run on machines without it.
 
 ## 16. PWA deployment notes
 

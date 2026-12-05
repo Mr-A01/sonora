@@ -26,12 +26,14 @@ test('no web admin: no assets binding and no admin SPA files', () => {
   assert.deepEqual(Object.keys(config.vars || {}).sort(), ['ALLOWED_ORIGINS', 'PUBLIC_WORKER_URL'], 'only the two public vars remain');
 });
 
-test('CORS allows both fork and upstream GitHub Pages origins plus the Tauri desktop origin', () => {
+test('CORS allows both fork and upstream GitHub Pages origins plus the Tauri desktop and Android origins', () => {
   const config = readConfig();
   const allowed = String(config.vars?.ALLOWED_ORIGINS || '').split(',').map((value) => value.trim());
   assert.ok(allowed.includes('https://mhdlabs.github.io'));
   assert.ok(allowed.includes('https://mr-a01.github.io'));
   assert.ok(allowed.includes('tauri://localhost'), 'the desktop webview origin must be allowlisted for engines that send it literally');
+  assert.ok(allowed.includes('http://tauri.localhost'), 'the Android/Windows WebView origin must be allowlisted or the app library renders empty');
+  assert.ok(allowed.includes('https://tauri.localhost'), 'the opt-in https WebView origin must be allowlisted alongside the http variant');
 });
 
 test('migration 0005 adds ordering, pending edits, OAuth columns and error codes', () => {

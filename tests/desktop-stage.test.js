@@ -42,6 +42,7 @@ test('desktop staging copies exactly the maintained player files, verbatim', () 
       'js/dsp.js',
       'js/eq.js',
       'js/id3.js',
+      'js/media-import.js',
       'manifest.webmanifest',
       'sw.js',
     ];
