@@ -148,7 +148,7 @@ jobs:
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Force -Path dist-windows | Out-Null
-          $name = 'SONORA-0.1.1-windows-x64-portable.exe'
+          $name = 'SONORA-0.1.2-windows-x64-portable.exe'
           Copy-Item src-tauri/target/release/sonora.exe "dist-windows/$name"
           $hash = (Get-FileHash -Algorithm SHA256 "dist-windows/$name").Hash.ToLower()
           "$hash  $name" | Out-File -Encoding ascii "dist-windows/$name.sha256"

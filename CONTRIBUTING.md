@@ -71,7 +71,7 @@ or playback; those need the deployed checks in `OPERATIONS.md`.
   branch, and never commit generated output (`desktop/`,
   `src-tauri/target/`, `node_modules/`, `.wrangler/`), local
   secret files (`.dev.vars`, `.env`), or D1 dumps.
-- Version `0.1.1` is the current release version. Do not bump it
+- Version `0.1.2` is the current release version. Do not bump it
   in a routine change; a version bump is its own reviewed change
   that updates `tauri.conf.json`, `Cargo.toml`, the packaging
   tests, and the docs together.

@@ -129,7 +129,7 @@ jobs:
           dpkg-deb --info "$DEB" | tee /tmp/deb-info.txt
           dpkg-deb --field "$DEB" Package Version Architecture Depends | tee /tmp/deb-control.txt
           grep -q '^Package: sonora$' /tmp/deb-control.txt
-          grep -q '^Version: 0.1.1' /tmp/deb-control.txt
+          grep -q '^Version: 0.1.2' /tmp/deb-control.txt
           grep -q '^Architecture: amd64$' /tmp/deb-control.txt
           for dep in libwebkit2gtk-4.1-0 libgtk-3-0 libgstreamer1.0-0 gstreamer1.0-plugins-base gstreamer1.0-plugins-good gstreamer1.0-plugins-bad gstreamer1.0-libav; do
             grep -q "$dep" /tmp/deb-control.txt || { echo "MISSING DECLARED DEP: $dep"; exit 1; }

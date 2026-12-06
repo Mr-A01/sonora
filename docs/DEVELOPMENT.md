@@ -130,7 +130,7 @@ credentials.
 node scripts/stage-desktop.mjs   # copies only player files to desktop/dist (generated)
 ```
 
-The shell is complete (`src-tauri/`, version `0.1.1`); CI builds a
+The shell is complete (`src-tauri/`, version `0.1.2`); CI builds a
 native Arch package (Tauri `pacman` target + `makepkg`), a DEB and
 an AppImage, a portable Windows EXE, and four Android APKs; see
 `OPERATIONS.md` §15 for the per-target workflows, the explicit

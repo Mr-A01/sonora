@@ -17,7 +17,7 @@
 # whatever the generator wrote: this workflow records them from the
 # build log and from `aapt2 dump badging`, and asserts NO invented
 # values for them. It asserts only applicationId
-# (com.mhdlabs.sonora) and versionName (0.1.1), read from the real
+# (com.mhdlabs.sonora) and versionName (0.1.2), read from the real
 # APK badging output.
 #
 # Mobile entry point prerequisite: Android has no main(), so the
@@ -193,7 +193,7 @@ jobs:
           echo '--- applicationId + versionName from badging (every APK) ---'
           for f in /tmp/badging-*.txt; do
             grep -q "name='com.mhdlabs.sonora'" "$f" || { echo "BAD applicationId in $f"; exit 1; }
-            grep -q "versionName='0.1.1'" "$f" || { echo "BAD versionName in $f"; exit 1; }
+            grep -q "versionName='0.1.2'" "$f" || { echo "BAD versionName in $f"; exit 1; }
           done
           echo '--- universal APK carries all three ABIs; split APKs carry exactly one ---'
           UNIVERSAL=$(ls dist-android-unsigned/*universal*.apk)
@@ -254,10 +254,10 @@ jobs:
             echo "SIGNING MODE: UNKNOWN (SIGNED=$SIGNED); refusing to stage unlabelled APKs"
             exit 1
           fi
-          cp dist-android/*universal*.apk "stage-universal/SONORA-0.1.1-android-universal.apk"
-          cp dist-android/*-arm64-release*.apk "stage-arm64/SONORA-0.1.1-android-arm64-v8a.apk"
-          cp dist-android/*-arm-release*.apk "stage-armv7/SONORA-0.1.1-android-armeabi-v7a.apk"
-          cp dist-android/*-x86_64-release*.apk "stage-x86_64/SONORA-0.1.1-android-x86_64.apk"
+          cp dist-android/*universal*.apk "stage-universal/SONORA-0.1.2-android-universal.apk"
+          cp dist-android/*-arm64-release*.apk "stage-arm64/SONORA-0.1.2-android-arm64-v8a.apk"
+          cp dist-android/*-arm-release*.apk "stage-armv7/SONORA-0.1.2-android-armeabi-v7a.apk"
+          cp dist-android/*-x86_64-release*.apk "stage-x86_64/SONORA-0.1.2-android-x86_64.apk"
           for d in stage-universal stage-arm64 stage-armv7 stage-x86_64; do
             (cd "$d" && for f in *.apk; do sha256sum "$f" > "$f.sha256"; done)
             ls -l "$d/"

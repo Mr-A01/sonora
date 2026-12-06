@@ -107,7 +107,7 @@ package; install from the release asset.
 
 ```bash
 # verify the hash first, then run from any folder (no install step)
-# SONORA-0.1.1-windows-x64-portable.exe
+# SONORA-0.1.2-windows-x64-portable.exe
 ```
 
 The EXE is unsigned (Windows SmartScreen will warn on first run)
@@ -116,18 +116,18 @@ present on most updated Windows 10 systems. Without WebView2 it
 cannot render; install the Evergreen WebView2 Runtime from
 Microsoft and relaunch. It bundles no browser engine.
 
-### Android: four APKs (version 0.1.1)
+### Android: four APKs (version 0.1.2)
 
 | File | Install on |
 |---|---|
-| `SONORA-0.1.1-android-universal.apk` | Any supported device (largest file) |
-| `SONORA-0.1.1-android-arm64-v8a.apk` | Modern 64-bit ARM phones |
-| `SONORA-0.1.1-android-armeabi-v7a.apk` | 32-bit ARM devices, including the likely Galaxy S6 variant (unverified on a real S6) |
-| `SONORA-0.1.1-android-x86_64.apk` | 64-bit x86 emulators and devices |
+| `SONORA-0.1.2-android-universal.apk` | Any supported device (largest file) |
+| `SONORA-0.1.2-android-arm64-v8a.apk` | Modern 64-bit ARM phones |
+| `SONORA-0.1.2-android-armeabi-v7a.apk` | 32-bit ARM devices, including the likely Galaxy S6 variant (unverified on a real S6) |
+| `SONORA-0.1.2-android-x86_64.apk` | 64-bit x86 emulators and devices |
 
 ```bash
 # install one APK on a connected device (enable sideloading first)
-adb install SONORA-0.1.1-android-arm64-v8a.apk
+adb install SONORA-0.1.2-android-arm64-v8a.apk
 ```
 
 APKs built without the owner's signing secrets are TEST-SIGNED
@@ -154,7 +154,7 @@ error. See [`docs/OPERATIONS.md`](docs/OPERATIONS.md) §15.10.
 
 ```bash
 # install (from the GitHub Release asset)
-sudo pacman -U ./sonora-bin-0.1.1-1-x86_64.pkg.tar.zst
+sudo pacman -U ./sonora-bin-0.1.2-1-x86_64.pkg.tar.zst
 
 # run (also in the desktop menu as SONORA)
 sonora
@@ -173,7 +173,7 @@ declared in the package (`webkit2gtk-4.1`, `gtk3`, `gstreamer`,
 
 ```bash
 # install (from the GitHub Release asset; resolves the declared runtime deps)
-sudo apt-get install ./sonora_0.1.1_amd64.deb
+sudo apt-get install ./sonora_0.1.2_amd64.deb
 
 # run
 sonora
@@ -191,15 +191,15 @@ runtime of its own.
 
 ```bash
 # make executable and run (needs FUSE, libfuse2, on the host)
-chmod +x SONORA_0.1.1_amd64.AppImage
-./SONORA_0.1.1_amd64.AppImage
+chmod +x SONORA_0.1.2_amd64.AppImage
+./SONORA_0.1.2_amd64.AppImage
 ```
 
 The AppImage filename follows the bundler convention and is
 confirmed by the first green CI run. It uses the host GTK,
 WebKitGTK, and GStreamer libraries and plugins and bundles no
 GStreamer runtime. Without FUSE on the host, extract it instead:
-`./SONORA_0.1.1_amd64.AppImage --appimage-extract` and run
+`./SONORA_0.1.2_amd64.AppImage --appimage-extract` and run
 `squashfs-root/AppRun`.
 
 ## 🧪 Tests

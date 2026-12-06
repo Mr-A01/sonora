@@ -679,17 +679,17 @@ node --test tests/*.test.js
 node scripts/stage-desktop.mjs
 cd src-tauri
 cargo tauri build   # pacman target only, per tauri.conf.json
-# -> src-tauri/target/release/bundle/pacman/SONORA_0.1.1_x86_64.tar.gz
+# -> src-tauri/target/release/bundle/pacman/SONORA_0.1.2_x86_64.tar.gz
 # (data/ tree only; sibling PKGBUILD + .SRCINFO in the same dir; NOT a ready package)
 ```
 
 ```bash
 mkdir -p /tmp/sonora-pkgbuild
-cp src-tauri/target/release/bundle/pacman/SONORA_0.1.1_x86_64.tar.gz src-tauri/target/release/bundle/pacman/PKGBUILD src-tauri/target/release/bundle/pacman/.SRCINFO /tmp/sonora-pkgbuild/
+cp src-tauri/target/release/bundle/pacman/SONORA_0.1.2_x86_64.tar.gz src-tauri/target/release/bundle/pacman/PKGBUILD src-tauri/target/release/bundle/pacman/.SRCINFO /tmp/sonora-pkgbuild/
 cd /tmp/sonora-pkgbuild
 makepkg --noconfirm   # as a non-root user; never run makepkg as root (it extracts the archive itself)
-# -> sonora-bin-0.1.1-1-x86_64.pkg.tar.zst
-sudo pacman -U ./sonora-bin-0.1.1-1-x86_64.pkg.tar.zst
+# -> sonora-bin-0.1.2-1-x86_64.pkg.tar.zst
+sudo pacman -U ./sonora-bin-0.1.2-1-x86_64.pkg.tar.zst
 ```
 
 Targets semantics (read before changing any workflow): the config
@@ -808,7 +808,7 @@ this milestone.
 
 Deliverable: the genuine Tauri release executable
 (`src-tauri/target/release/sonora.exe`, x86_64), renamed in CI to
-`SONORA-0.1.1-windows-x64-portable.exe` (provisional name until
+`SONORA-0.1.2-windows-x64-portable.exe` (provisional name until
 the first green Windows run confirms the build output path), with
 a SHA256 sidecar. No installer is shipped: there is no NSIS or
 WiX configuration, and the user runs the EXE from any folder. The
@@ -843,7 +843,7 @@ recorded with its result):
 
 ### 15.7 Android APKs
 
-Deliverables: exactly four APKs, all version `0.1.1`,
+Deliverables: exactly four APKs, all version `0.1.2`,
 applicationId `com.mhdlabs.sonora`:
 
 | Artifact | ABI inside | Intended device class |
@@ -871,7 +871,7 @@ pass and one `--split-per-abi` pass. The generated
 whatever the generator wrote; they are recorded from the first
 green run log and from `aapt2 dump badging` output, and are not
 asserted here until then. The job asserts, from the real APKs:
-applicationId `com.mhdlabs.sonora`, versionName `0.1.1`, the ABI
+applicationId `com.mhdlabs.sonora`, versionName `0.1.2`, the ABI
 contents in the table above, and no `lib/x86/` entry.
 
 Mobile entry point: Android and iOS have no `main()`. The Tauri

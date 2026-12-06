@@ -102,7 +102,7 @@ jobs:
           ls -l /work/dist/
           pacman -Qip "$PKG" | tee /tmp/pkginfo.txt
           grep -q '^Name.*: sonora-bin' /tmp/pkginfo.txt
-          grep -q '^Version.*: 0.1.1-1' /tmp/pkginfo.txt
+          grep -q '^Version.*: 0.1.2-1' /tmp/pkginfo.txt
           for dep in webkit2gtk-4.1 gtk3 gstreamer gst-plugins-base gst-plugins-good gst-plugins-bad gst-libav glib2; do
             grep -q "$dep" /tmp/pkginfo.txt || { echo "MISSING DECLARED DEP: $dep"; exit 1; }
           done
