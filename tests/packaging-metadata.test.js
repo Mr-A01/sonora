@@ -10,7 +10,7 @@ import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const root = join(dirname(fileURLToPath(import.meta.url)), '..');
-const VERSION = '0.1.1';
+const VERSION = '0.1.2';
 const IDENTIFIER = 'com.mhdlabs.sonora';
 const PRODUCT = 'SONORA';
 
@@ -63,7 +63,7 @@ test('Android scaffolding guard: generated files asserted only after cargo tauri
     gradle.includes(IDENTIFIER) || manifest.includes(IDENTIFIER),
     'generated Android project carries applicationId com.mhdlabs.sonora',
   );
-  assert.ok(gradle.includes(VERSION) || manifest.includes(VERSION), 'generated Android project carries versionName 0.1.1');
+  assert.ok(gradle.includes(VERSION) || manifest.includes(VERSION), 'generated Android project carries versionName 0.1.2');
   // versionCode, minSdk, targetSdk, and compileSdk are whatever the
   // generator wrote: this test records nothing about them and
   // asserts no invented values. The android CI job prints the real

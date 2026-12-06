@@ -73,7 +73,7 @@ test('tauri shell config agrees with the staging output and grants no plugins', 
   const conf = JSON.parse(readFileSync(join(root, 'src-tauri', 'tauri.conf.json'), 'utf8'));
   assert.equal(conf.productName, 'SONORA');
   assert.equal(conf.identifier, 'com.mhdlabs.sonora');
-  assert.equal(conf.version, '0.1.1');
+  assert.equal(conf.version, '0.1.2');
   assert.equal(conf.build.frontendDist, '../desktop/dist');
   // Targets semantics: the config lists the full union of bundle
   // targets, and every CI job selects its own subset with an explicit
