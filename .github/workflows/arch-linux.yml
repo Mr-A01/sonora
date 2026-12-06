@@ -154,9 +154,12 @@ jobs:
           cargo tauri --version
           node scripts/stage-desktop.mjs
           node --test tests/*.test.js
+          # --offline: same index-drift failure as PR #16 (see the
+          # cargo-lock job comment below). The check still fails when
+          # the lockfile is stale against Cargo.toml.
           if [ -f src-tauri/Cargo.lock ]; then
             echo 'Cargo.lock present: verifying it is current (--locked check)'
-            cargo generate-lockfile --locked --manifest-path src-tauri/Cargo.toml
+            cargo generate-lockfile --locked --offline --manifest-path src-tauri/Cargo.toml
           else
             echo 'No Cargo.lock yet: exact crate pins in Cargo.toml are the determinism mechanism (see OPERATIONS §15.8)'
           fi
@@ -251,9 +254,13 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
+          # --offline: without it, ordinary crates.io index drift
+          # is misread as a stale lockfile (PR #16) and this job
+          # regenerates and commits churn. A lockfile stale against
+          # Cargo.toml still fails the check and is regenerated below.
           if [ -f src-tauri/Cargo.lock ]; then
             echo 'Cargo.lock exists: checking currency (--locked).'
-            if cargo generate-lockfile --locked --manifest-path src-tauri/Cargo.toml; then
+            if cargo generate-lockfile --locked --offline --manifest-path src-tauri/Cargo.toml; then
               echo 'Cargo.lock is current: nothing to commit.'
               exit 0
             fi

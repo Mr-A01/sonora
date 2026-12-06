@@ -107,11 +107,19 @@ jobs:
         with:
           toolchain: stable
           targets: aarch64-linux-android,armv7-linux-androideabi,i686-linux-android,x86_64-linux-android
+      # --offline: `cargo generate-lockfile` re-resolves against the
+      # live crates.io index, so a bare --locked check fails whenever
+      # any crate version moved after the lockfile was generated
+      # (PR #16: the identical tree passed on 5 Dec and failed on
+      # 6 Dec 2026 on all three runners with the same --locked
+      # error). --locked --offline verifies the lockfile against the
+      # manifests from local data only; a lockfile stale against
+      # Cargo.toml still fails. The guard is not weakened.
       - name: Verify Cargo.lock currency when a lockfile exists
         run: |
           if [ -f src-tauri/Cargo.lock ]; then
             echo 'Cargo.lock present: verifying it is current (--locked check)'
-            cargo generate-lockfile --locked --manifest-path src-tauri/Cargo.toml
+            cargo generate-lockfile --locked --offline --manifest-path src-tauri/Cargo.toml
           else
             echo 'No Cargo.lock yet: exact crate pins in Cargo.toml are the determinism mechanism (see OPERATIONS §15.8)'
           fi
