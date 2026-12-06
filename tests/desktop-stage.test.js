@@ -153,7 +153,7 @@ test('tauri shell config agrees with the staging output and grants no plugins', 
   assert.match(conf.app.security.csp, /font-src 'self' https:\/\/cdn\.jsdelivr\.net/);
   const cargo = readFileSync(join(root, 'src-tauri', 'Cargo.toml'), 'utf8');
   assert.match(cargo, /name = "sonora"/);
-  assert.match(cargo, /version = "0\.1\.1"/);
+  assert.match(cargo, /version = "0\.1\.2"/);
   // Tauri CLI 2.13.0 is the first CLI release whose pinned tauri-bundler
   // (2.11.0) ships the pacman bundle target: bundler 2.10.0 (pinned by
   // CLI 2.12.0) has no pacman bundler, and the PKGBUILD/.SRCINFO are
