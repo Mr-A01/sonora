@@ -811,7 +811,7 @@ and an empty `capabilities/default.json` (no fs/shell plugins).
 `scripts/stage-desktop.mjs` (Node, no bundler) copies only
 `index.html`, `css/`, `js/`, `icons/`, `manifest.webmanifest` and
 `sw.js` (16 files) into `desktop/dist`; the web root remains the single
-source of truth. Version `0.1.1`. The Tauri CLI is pinned to `2.13.0`
+source of truth. Version `0.1.2`. The Tauri CLI is pinned to `2.13.0`
 (the first release with the `pacman` bundle target). CI builds five
 artifact families from one config: the native Arch package in a real
 Arch Linux container with `makepkg` (`arch-linux.yml`), a DEB and an
