@@ -1,6 +1,6 @@
 [package]
 name = "sonora"
-version = "0.1.1"
+version = "0.1.2"
 description = "SONORA — Listen deeper. Desktop player (Tauri 2 shell around the static web player)."
 authors = ["MHDLabs"]
 edition = "2021"
