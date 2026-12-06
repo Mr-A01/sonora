@@ -386,3 +386,11 @@ footer button:hover {
 #player .trow {
   cursor: pointer;
 }
+
+/* Your files & imports section (home, music, library files tab) */
+.files-grid{display:grid;grid-template-columns:1fr 1fr;gap:28px;align-items:start}
+@media(max-width:760px){.files-grid{grid-template-columns:1fr}}
+[data-import-form]{display:flex;gap:10px;flex-wrap:wrap;align-items:stretch;margin:4px 0 10px}
+.import-url{flex:1 1 260px;min-width:0;background:var(--bg2,#141210);border:1px solid var(--line2);border-radius:10px;color:var(--ink);font:inherit;font-size:14px;padding:11px 14px;outline:none}
+.import-url:focus{border-color:var(--acc)}
+[data-import-status]:empty{display:none}

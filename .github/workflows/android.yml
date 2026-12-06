@@ -1,0 +1,310 @@
+# SONORA Android APKs (Tauri 2 + system WebView).
+#
+# Android only. Exactly four APKs, no 32-bit x86 (i686):
+# universal + arm64-v8a + armeabi-v7a + x86_64, built with two
+# `cargo tauri android build --apk` passes (one universal, one
+# --split-per-abi) over --target aarch64, armv7, x86_64. The i686
+# Rust target is installed only so `android init` does not prompt
+# for it; no i686 APK is built or shipped, and the ABI assertions
+# below fail the job if any lib/x86/ entry appears.
+#
+# Scaffolding is NEVER hand-written: when src-tauri/gen/android is
+# absent, this job runs `cargo tauri android init` in CI (JDK +
+# Android SDK/NDK + Rust Android targets + CLI =2.13.0), prints the
+# generated metadata lines to the log, and commits the generated
+# files back with [skip ci] (same pattern as cargo-lock.yml). The
+# generated versionCode/minSdk/targetSdk/compileSdk values are
+# whatever the generator wrote: this workflow records them from the
+# build log and from `aapt2 dump badging`, and asserts NO invented
+# values for them. It asserts only applicationId
+# (com.mhdlabs.sonora) and versionName (0.1.1), read from the real
+# APK badging output.
+#
+# Mobile entry point prerequisite: Android has no main(), so the
+# builder must exist as a library entry point. src-tauri/src/lib.rs
+# (mobile_entry_point, crate-type staticlib/cdylib/rlib) is
+# committed in the repo and src/main.rs is untouched; this job fails
+# fast with a clear message if lib.rs is missing, instead of
+# failing obscurely inside Gradle.
+#
+# Signing: release signing uses CI secrets ONLY (the owner
+# provisions the keystore; no key material is in the repo). If all
+# four secrets are present (ANDROID_KEYSTORE_BASE64,
+# ANDROID_KEYSTORE_PASSWORD, ANDROID_KEY_ALIAS,
+# ANDROID_KEY_PASSWORD), each APK is signed here with apksigner
+# (v1+v2+v3) and verified; that real-signing path is untouched by
+# test signing. Otherwise the APKs are TEST-SIGNED with an
+# ephemeral debug keystore generated inside the run (random
+# password, keytool from the installed JDK, deleted in the same
+# step, never stored or reused): installable for testing, NOT a
+# release signature. They keep the canonical staged filenames and
+# carry a TEST-SIGNED.txt marker stating the key is random per
+# run and that a release-key build requires uninstalling the
+# test-signed app first (Android updates require identical
+# signatures). Never describe a test-signed APK as
+# release-signed. The signing step does not rely on the
+# generated Gradle project wiring keystore.properties: the APKs
+# are signed after the Gradle build, from the workflow.
+#
+# Galaxy S6 honesty: the S6 (Exynos 7420) is 64-bit hardware but
+# Samsung shipped 32-bit Android on it, so the armeabi-v7a APK is
+# the LIKELY S6 variant and ARM64-on-S6 is UNVERIFIED. No claim
+# about the S6 is made from CI; physical-device testing remains
+# the owner's step (see OPERATIONS §15.7).
+#
+# Triggers: pushes to release/desktop-distribution and main, v* tags,
+# PRs to main, manual dispatch. The scaffold commit-back step runs
+# only on non-PR runs on release/desktop-distribution or main.
+# No pages concurrency group is used. No production secrets are used
+# except the Android signing secrets, which are referenced only in
+# the signing steps.
+#
+# NOTE: this file cannot be pushed through the GitHub API (403 on
+# .github/workflows/* paths). It must be applied through the GitHub
+# web UI before CI can run. Until then, no APK may be claimed.
+
+name: SONORA Android (APKs)
+
+on:
+  push:
+    branches: [release/desktop-distribution, main]
+    tags: ['v*']
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Build + verify 4 APKs
+    runs-on: ubuntu-22.04
+    timeout-minutes: 90
+    permissions:
+      contents: write
+    env:
+      ANDROID_HOME: ${{ github.workspace }}/android-sdk
+      ANDROID_SDK_ROOT: ${{ github.workspace }}/android-sdk
+      NDK_VERSION: 27.0.12077973
+    steps:
+      - name: Check out
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+      - name: Set up Node.js
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: '22'
+      - name: Run frontend tests
+        run: node --test tests/*.test.js
+      - name: Install JDK 17 + unzip
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y openjdk-17-jdk-headless unzip
+          echo "JAVA_HOME=/usr/lib/jvm/java-17-openjdk-amd64" >> "$GITHUB_ENV"
+          /usr/lib/jvm/java-17-openjdk-amd64/bin/java -version
+      - name: Install stable Rust + Android targets
+        uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1 (stable)
+        with:
+          toolchain: stable
+          targets: aarch64-linux-android,armv7-linux-androideabi,i686-linux-android,x86_64-linux-android
+      # cargo metadata --locked verifies the lockfile against the manifests
+      # without re-resolving. `cargo generate-lockfile` rebuilds the resolve
+      # against the live index (broke on PR #16 when memchr 2.8.4 was
+      # published), and --offline fails on fresh runners with an empty
+      # registry cache ("no matching package named serde"). metadata --locked
+      # errors only when the lockfile is stale against Cargo.toml.
+      # The guard is not weakened.
+      - name: Verify Cargo.lock currency when a lockfile exists
+        run: |
+          if [ -f src-tauri/Cargo.lock ]; then
+            echo 'Cargo.lock present: verifying it is current (--locked check)'
+            cargo metadata --locked --format-version 1 --manifest-path src-tauri/Cargo.toml > /dev/null
+          else
+            echo 'No Cargo.lock yet: exact crate pins in Cargo.toml are the determinism mechanism (see OPERATIONS §15.8)'
+          fi
+      - name: Install Tauri CLI (pinned, never ^2)
+        run: cargo install tauri-cli --version "=2.13.0"
+      - name: Install Android SDK + NDK (pinned versions)
+        run: |
+          mkdir -p "$ANDROID_HOME/cmdline-tools"
+          cd /tmp
+          curl -fsSL -o cmdline-tools.zip 'https://dl.google.com/android/repository/commandlinetools-linux-11076708_latest.zip'
+          unzip -q cmdline-tools.zip -d /tmp/cmdline-tools-tmp
+          mkdir -p "$ANDROID_HOME/cmdline-tools/latest"
+          cp -r /tmp/cmdline-tools-tmp/cmdline-tools/* "$ANDROID_HOME/cmdline-tools/latest/"
+          export PATH="$ANDROID_HOME/cmdline-tools/latest/bin:$PATH"
+          yes | sdkmanager --licenses >/dev/null
+          sdkmanager --install "platform-tools" "platforms;android-34" "build-tools;34.0.0" "ndk;$NDK_VERSION"
+          echo "NDK_HOME=$ANDROID_HOME/ndk/$NDK_VERSION" >> "$GITHUB_ENV"
+          echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/$NDK_VERSION" >> "$GITHUB_ENV"
+          ls "$ANDROID_HOME/ndk/$NDK_VERSION" | head -5
+          sdkmanager --list_installed | head -20
+      - name: Fail fast if the mobile entry point is missing
+        run: |
+          test -f src-tauri/src/lib.rs || { echo 'BLOCKER: src-tauri/src/lib.rs is missing. Android has no main(): the Tauri builder must exist as a library entry point with #[cfg_attr(mobile, tauri::mobile_entry_point)]. See OPERATIONS §15.7.'; exit 1; }
+          grep -q 'mobile_entry_point' src-tauri/src/lib.rs || { echo 'BLOCKER: lib.rs lacks mobile_entry_point'; exit 1; }
+          grep -q 'crate-type = \["staticlib", "cdylib", "rlib"\]' src-tauri/Cargo.toml || { echo 'BLOCKER: Cargo.toml [lib] crate-type is missing'; exit 1; }
+      - name: Run cargo tauri android init when gen/android is absent
+        run: |
+          if [ -d src-tauri/gen/android ]; then
+            echo 'gen/android already exists: skipping init (generated files are committed, not regenerated).'
+            echo 'GEN_CREATED=false' >> "$GITHUB_ENV"
+          else
+            echo 'gen/android absent: running cargo tauri android init (scaffolding is generated, never hand-written).'
+            (cd src-tauri && cargo tauri android init </dev/null)
+            echo 'GEN_CREATED=true' >> "$GITHUB_ENV"
+          fi
+          git status --short
+      - name: Print generated Android metadata (recorded, not invented)
+        run: |
+          echo '--- build.gradle.kts (applicationId / SDK / version lines) ---'
+          grep -nE 'applicationId|namespace|minSdk|targetSdk|compileSdk|versionCode|versionName' src-tauri/gen/android/app/build.gradle.kts || true
+          echo '--- AndroidManifest.xml (package / version lines) ---'
+          grep -nE 'package=|android:version' src-tauri/gen/android/app/src/main/AndroidManifest.xml || true
+          echo '--- tauri.properties if generated ---'
+          cat src-tauri/gen/android/tauri.properties 2>/dev/null || echo '(no tauri.properties yet; generated at build time)'
+      - name: Stage the player
+        run: node scripts/stage-desktop.mjs
+      - name: Build universal APK (aarch64 + armv7 + x86_64, no i686)
+        working-directory: src-tauri
+        run: cargo tauri android build --apk --target aarch64 --target armv7 --target x86_64 </dev/null
+      - name: Build per-ABI APKs (split-per-abi, same three targets)
+        working-directory: src-tauri
+        run: cargo tauri android build --apk --split-per-abi --target aarch64 --target armv7 --target x86_64 </dev/null
+      - name: Collect exactly 4 APKs
+        run: |
+          find src-tauri/gen/android/app/build/outputs/apk -name '*.apk' | sort | tee /tmp/all-apks.txt
+          APK_COUNT=$(wc -l < /tmp/all-apks.txt)
+          echo "apk files found: $APK_COUNT (expect exactly 4)"
+          [ "$APK_COUNT" -eq 4 ]
+          mkdir -p dist-android-unsigned
+          cp $(cat /tmp/all-apks.txt) dist-android-unsigned/
+          ls -l dist-android-unsigned/
+      - name: Assert APK ABI contents + metadata from real APKs
+        run: |
+          export PATH="$ANDROID_HOME/build-tools/34.0.0:$PATH"
+          for apk in dist-android-unsigned/*.apk; do
+            echo "=== $apk ==="
+            unzip -l "$apk" | grep -E 'lib/(arm64-v8a|armeabi-v7a|x86_64|x86)/' || true
+            aapt2 dump badging "$apk" | grep -E '^package:|^sdkVersion:|^targetSdkVersion:' | tee "/tmp/badging-$(basename "$apk").txt"
+          done
+          echo '--- no 32-bit x86 (lib/x86/) anywhere ---'
+          if unzip -l dist-android-unsigned/*.apk | grep -q 'lib/x86/'; then echo 'FORBIDDEN: 32-bit x86 ABI present'; exit 1; fi
+          echo '--- applicationId + versionName from badging (every APK) ---'
+          for f in /tmp/badging-*.txt; do
+            grep -q "name='com.mhdlabs.sonora'" "$f" || { echo "BAD applicationId in $f"; exit 1; }
+            grep -q "versionName='0.1.1'" "$f" || { echo "BAD versionName in $f"; exit 1; }
+          done
+          echo '--- universal APK carries all three ABIs; split APKs carry exactly one ---'
+          UNIVERSAL=$(ls dist-android-unsigned/*universal*.apk)
+          for abi in arm64-v8a armeabi-v7a x86_64; do unzip -l "$UNIVERSAL" | grep -q "lib/$abi/" || { echo "universal APK missing $abi"; exit 1; }; done
+          for pair in 'arm64:arm64-v8a' 'arm:armeabi-v7a' 'x86_64:x86_64'; do
+            short="${pair%%:*}"; want="${pair##*:}"
+            f=$(ls dist-android-unsigned/*-"$short"-release*.apk)
+            for abi in arm64-v8a armeabi-v7a x86_64; do
+              if [ "$abi" = "$want" ]; then unzip -l "$f" | grep -q "lib/$abi/" || { echo "$f missing $want"; exit 1; };
+              else unzip -l "$f" | grep -q "lib/$abi/" && { echo "$f wrongly contains $abi"; exit 1; } || true; fi
+            done
+          done
+          echo 'APK ABI + METADATA ASSERTIONS PASSED'
+      - name: Sign APKs (real keystore when secrets present, else ephemeral test key)
+        id: signing
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          export PATH="$ANDROID_HOME/build-tools/34.0.0:$PATH"
+          mkdir -p dist-android
+          if [ -n "$ANDROID_KEYSTORE_BASE64" ] && [ -n "$ANDROID_KEYSTORE_PASSWORD" ] && [ -n "$ANDROID_KEY_ALIAS" ] && [ -n "$ANDROID_KEY_PASSWORD" ]; then
+            echo 'All four signing secrets are present: signing with apksigner (v1+v2+v3).'
+            echo "$ANDROID_KEYSTORE_BASE64" | base64 -d > /tmp/sonora-release.keystore
+            for apk in dist-android-unsigned/*.apk; do
+              base=$(basename "$apk")
+              apksigner sign --ks /tmp/sonora-release.keystore --ks-pass "pass:$ANDROID_KEYSTORE_PASSWORD" --ks-key-alias "$ANDROID_KEY_ALIAS" --key-pass "pass:$ANDROID_KEY_PASSWORD" --v1-signing-enabled true --v2-signing-enabled true --v3-signing-enabled true --out "dist-android/$base" "$apk"
+              apksigner verify --verbose "dist-android/$base"
+            done
+            rm -f /tmp/sonora-release.keystore
+            echo 'SIGNED=true' >> "$GITHUB_ENV"
+          else
+            echo 'Signing secrets are absent or incomplete: TEST-SIGNING with an ephemeral debug key generated for this run only (never stored, never reused, deleted below). This is NOT a release signature.'
+            TEST_PW="$(openssl rand -hex 16)"
+            "$JAVA_HOME/bin/keytool" -genkeypair -keystore /tmp/sonora-test.keystore -storepass "$TEST_PW" -keypass "$TEST_PW" -alias sonora-test -keyalg RSA -keysize 2048 -validity 1 -dname "CN=SONORA Test" -noprompt
+            for apk in dist-android-unsigned/*.apk; do
+              base=$(basename "$apk")
+              apksigner sign --ks /tmp/sonora-test.keystore --ks-pass "pass:$TEST_PW" --ks-key-alias sonora-test --key-pass "pass:$TEST_PW" --v1-signing-enabled true --v2-signing-enabled true --v3-signing-enabled true --out "dist-android/$base" "$apk"
+              apksigner verify --verbose --print-certs "dist-android/$base"
+            done
+            rm -f /tmp/sonora-test.keystore
+            TEST_CERT_SHA256=$(apksigner verify --print-certs dist-android/*universal*.apk | grep -i 'SHA-256 digest' | head -n 1 | tr -d ': ' | grep -oE '[0-9a-f]{64}' | head -n 1 || true)
+            echo "Test-signing certificate SHA-256 fingerprint: ${TEST_CERT_SHA256:-not parsed from verify output; see the apksigner verify output above}"
+            echo "TEST_CERT_SHA256=$TEST_CERT_SHA256" >> "$GITHUB_ENV"
+            echo 'SIGNED=test' >> "$GITHUB_ENV"
+          fi
+          ls -l dist-android/
+      - name: Stage canonical filenames + SHA256 sidecars
+        run: |
+          mkdir -p stage-universal stage-arm64 stage-armv7 stage-x86_64
+          if [ "$SIGNED" = 'true' ]; then
+            echo 'SIGNING MODE: REAL (owner keystore secrets present)'
+          elif [ "$SIGNED" = 'test' ]; then
+            echo 'SIGNING MODE: TEST (ephemeral random key generated for this run only; NOT a release signature)'
+          else
+            echo "SIGNING MODE: UNKNOWN (SIGNED=$SIGNED); refusing to stage unlabelled APKs"
+            exit 1
+          fi
+          cp dist-android/*universal*.apk "stage-universal/SONORA-0.1.1-android-universal.apk"
+          cp dist-android/*-arm64-release*.apk "stage-arm64/SONORA-0.1.1-android-arm64-v8a.apk"
+          cp dist-android/*-arm-release*.apk "stage-armv7/SONORA-0.1.1-android-armeabi-v7a.apk"
+          cp dist-android/*-x86_64-release*.apk "stage-x86_64/SONORA-0.1.1-android-x86_64.apk"
+          for d in stage-universal stage-arm64 stage-armv7 stage-x86_64; do
+            (cd "$d" && for f in *.apk; do sha256sum "$f" > "$f.sha256"; done)
+            ls -l "$d/"
+          done
+          if [ "$SIGNED" = 'test' ]; then
+            FPRINT="${TEST_CERT_SHA256:-see the apksigner verify output in the signing step log}"
+            printf '%s\n' 'TEST-SIGNED APK (NOT a release signature).' 'Signed in CI with a random ephemeral debug key generated for this run only; the key was deleted in the same step and is never stored or reused.' 'Certificate SHA-256 fingerprint:' "$FPRINT" 'Before installing a build signed with the real release key, uninstall this test-signed app: Android requires identical signatures for updates.' 'See OPERATIONS.md §15.7.' | tee stage-universal/TEST-SIGNED.txt stage-arm64/TEST-SIGNED.txt stage-armv7/TEST-SIGNED.txt stage-x86_64/TEST-SIGNED.txt
+          fi
+      - name: Upload universal APK
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: SONORA-android-universal
+          path: stage-universal/*
+          if-no-files-found: error
+          retention-days: 30
+      - name: Upload arm64 APK
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: SONORA-android-arm64
+          path: stage-arm64/*
+          if-no-files-found: error
+          retention-days: 30
+      - name: Upload armv7 APK
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: SONORA-android-armv7
+          path: stage-armv7/*
+          if-no-files-found: error
+          retention-days: 30
+      - name: Upload x86_64 APK
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: SONORA-android-x86_64
+          path: stage-x86_64/*
+          if-no-files-found: error
+          retention-days: 30
+      - name: Commit generated Android scaffolding back ([skip ci], non-PR only)
+        if: env.GEN_CREATED == 'true' && github.event_name != 'pull_request' && (github.ref == 'refs/heads/release/desktop-distribution' || github.ref == 'refs/heads/main')
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          git status --short
+          git add src-tauri/gen
+          git add -u src-tauri/Cargo.toml src-tauri/tauri.conf.json || true
+          git diff --cached --stat
+          if git diff --cached --quiet; then echo 'init produced no committable changes.'; exit 0; fi
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git commit -m '[skip ci] chore: commit generated Android scaffolding' -m 'Generated by cargo tauri android init (Tauri CLI =2.13.0). No file was hand-written; review the generated versionCode/minSdk/targetSdk values in the run log before relying on them.'
+          git push origin "HEAD:${{ github.ref_name }}"

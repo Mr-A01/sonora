@@ -1,0 +1,328 @@
+# SONORA Arch Linux (native package) — Tauri 2 + WebKitGTK.
+#
+# Linux only, Arch Linux only. No production secrets are used anywhere in
+# this file: the build job only compiles, packages, installs, and
+# smoke-tests in a container, and only the tag-gated release job
+# publishes a GitHub Release (contents: write).
+#
+# How it works: the frontend tests run on the Ubuntu runner; the real
+# build runs inside an archlinux/archlinux container (Docker on the
+# runner), because an Ubuntu runner cannot build a native Arch package.
+# The container installs the Arch build/runtime dependencies, builds the
+# Tauri `pacman` bundle (a .tar.gz with only the data/ tree, plus sibling
+# PKGBUILD + .SRCINFO — NOT a ready package), runs `makepkg` as a
+# non-root `builder` user to produce the .pkg.tar.zst, then installs it
+# with pacman, validates metadata/file list/linkage/desktop entry/
+# GStreamer elements, runs a launch smoke test under Xvfb, and removes
+# it again. The .pkg.tar.zst, its SHA256 sidecar, and the PKGBUILD +
+# .SRCINFO files (copied into dist/ by the builder script) are
+# uploaded as artifacts under the name SONORA-linux-pacman.
+#
+# Triggers: pushes to release/desktop-distribution and main, v* tags,
+# PRs to main, manual dispatch. The release job runs ONLY on v* tag pushes.
+#
+# Targets semantics: the config lists the full bundle-target union
+# (pacman, deb, appimage, app); this job selects pacman explicitly
+# with --bundles, so its output is identical to the pacman-only era
+# (see docs/OPERATIONS.md §15.4).
+#
+# Cargo.lock: this file also carries a guarded cargo-lock job (see
+# below) that runs `cargo generate-lockfile` on branch pushes and
+# commits ONLY src-tauri/Cargo.lock back with [skip ci] when it is
+# absent or stale. A standalone dispatch-only cargo-lock.yml stays
+# in the tree for manual use after merge to main: GitHub does not
+# list or dispatch workflows that exist only on a non-default
+# branch, so the dispatch-only file alone cannot land the
+# lockfile from this branch. After the lockfile lands, the
+# --locked guards in the build jobs execute on later runs.
+#
+# NOTE: this file cannot be pushed through the GitHub API (403 on
+# .github/workflows/* paths). It must be applied through the GitHub web
+# UI before CI can run. Until then, no build, artifact, or release may
+# be claimed. The RGBA icons (icons/*.png) likewise must be uploaded
+# through the web UI; binary files are never pushed through the API.
+#
+# The release step is idempotent: if a release (e.g. created alongside
+# the tag in the web UI) already exists for the tag, the artifacts are
+# uploaded to it and the draft is published, instead of failing on a
+# duplicate `gh release create`.
+#
+# Known limitations (see docs/OPERATIONS.md §15.2): the Worker CORS
+# exception for the desktop origin is deployed, but the real desktop
+# `Origin` header has never been observed and catalog loading inside
+# the desktop app on Arch is still unverified. The Xvfb smoke test
+# proves the installed app launches without GStreamer/GLib fatal
+# errors; it does NOT prove audio output or catalog loading.
+
+name: SONORA Arch Linux (native package)
+
+on:
+  push:
+    branches: [release/desktop-distribution, main]
+    tags: ['v*']
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Build + validate native Arch package
+    runs-on: ubuntu-22.04
+    timeout-minutes: 60
+    steps:
+      - name: Check out
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+      - name: Set up Node.js
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: '22'
+      - name: Run frontend tests
+        run: node --test tests/*.test.js
+      - name: Write container build scripts
+        run: |
+          mkdir -p "$RUNNER_TEMP/ci-scripts"
+          cat > "$RUNNER_TEMP/ci-scripts/arch-root.sh" <<'ROOT_EOS'
+          # Runs as root inside the Arch container: installs packages,
+          # hands the build to the non-root builder user, then validates
+          # the installed package. Never run makepkg as root.
+          set -euo pipefail
+          echo '--- install Arch build/runtime dependencies ---'
+          pacman -Syu --noconfirm --needed base-devel rust nodejs webkit2gtk-4.1 gtk3 gstreamer gst-plugins-base gst-plugins-good gst-plugins-bad gst-libav librsvg xorg-server-xvfb desktop-file-utils namcap
+          id builder 2>/dev/null || useradd -m builder
+          mkdir -p /tmp/sonora-pkgbuild
+          chown -R builder:builder /work /tmp/sonora-pkgbuild
+          echo '--- build as builder ---'
+          su - builder -s /bin/bash /ci-scripts/arch-builder.sh
+          echo '--- validation (root) ---'
+          PKG=$(echo /work/dist/*.pkg.tar.zst)
+          echo "package: $PKG"
+          ls -l /work/dist/
+          pacman -Qip "$PKG" | tee /tmp/pkginfo.txt
+          grep -q '^Name.*: sonora-bin' /tmp/pkginfo.txt
+          grep -q '^Version.*: 0.1.1-1' /tmp/pkginfo.txt
+          for dep in webkit2gtk-4.1 gtk3 gstreamer gst-plugins-base gst-plugins-good gst-plugins-bad gst-libav glib2; do
+            grep -q "$dep" /tmp/pkginfo.txt || { echo "MISSING DECLARED DEP: $dep"; exit 1; }
+          done
+          pacman -U --noconfirm "$PKG"
+          pacman -Ql sonora-bin | tee /tmp/filelist.txt
+          grep -q '/usr/bin/sonora$' /tmp/filelist.txt
+          grep -q '/usr/share/applications/SONORA.desktop$' /tmp/filelist.txt
+          grep -q 'gstreamer-1.0/libgsttauriasset.so$' /tmp/filelist.txt
+          grep -q 'hicolor/512x512/apps/sonora.png$' /tmp/filelist.txt
+          grep -q 'hicolor/32x32/apps/sonora.png$' /tmp/filelist.txt
+          SO_COUNT=$(grep -c '\.so$' /tmp/filelist.txt)
+          echo "bundled .so files: $SO_COUNT (expect 1: the Tauri asset:// plugin)"
+          [ "$SO_COUNT" -eq 1 ]
+          ldd /usr/bin/sonora | tee /tmp/ldd.txt
+          if grep -q 'not found' /tmp/ldd.txt; then echo 'MISSING LINKED LIBRARIES'; exit 1; fi
+          grep -q 'libwebkit2gtk-4.1' /tmp/ldd.txt
+          desktop-file-validate /usr/share/applications/SONORA.desktop
+          echo '--- namcap (advisory only) ---'
+          namcap "$PKG" || true
+          echo '--- GStreamer elements (host plugins) ---'
+          for e in appsrc autoaudiosink giostreamsrc decodebin faad avdec_mp3 flacdec wavparse pulsesink; do
+            gst-inspect-1.0 "$e" >/dev/null || { echo "MISSING ELEMENT: $e"; exit 1; }
+          done
+          echo '--- Xvfb launch smoke test ---'
+          RC=0
+          xvfb-run -a -s '-screen 0 1280x800x24' timeout -s TERM 20 /usr/bin/sonora > /tmp/sonora-smoke.log 2>&1 || RC=$?
+          echo "smoke exit code: $RC (124 = still running when the timeout fired)"
+          cat /tmp/sonora-smoke.log
+          [ "$RC" -eq 124 ]
+          if grep -qiE 'critical.*gst|gst.*critical|element .* not found|gstreamer.*not found' /tmp/sonora-smoke.log; then
+            echo 'FATAL GSTREAMER/GLIB PATTERN IN SMOKE LOG'
+            exit 1
+          fi
+          echo '--- clean removal ---'
+          pacman -Rns --noconfirm sonora-bin
+          test ! -e /usr/bin/sonora
+          echo 'ALL VALIDATION PASSED'
+          ROOT_EOS
+          cat > "$RUNNER_TEMP/ci-scripts/arch-builder.sh" <<'BUILDER_EOS'
+          # Runs as the non-root builder user inside the Arch container:
+          # builds the Tauri pacman bundle and runs makepkg.
+          set -euo pipefail
+          export PATH="$HOME/.cargo/bin:$PATH"
+          cd /work
+          rustc --version
+          cargo --version
+          node --version
+          cargo install tauri-cli --version "=2.13.0"
+          cargo tauri --version
+          node scripts/stage-desktop.mjs
+          node --test tests/*.test.js
+          # cargo metadata --locked verifies the lockfile against the manifests
+          # without re-resolving. `cargo generate-lockfile` rebuilds the resolve
+          # against the live index (broke on PR #16 when memchr 2.8.4 was
+          # published), and --offline fails on fresh runners with an empty
+          # registry cache ("no matching package named serde"). metadata --locked
+          # errors only when the lockfile is stale against Cargo.toml.
+          # The guard is not weakened.
+          if [ -f src-tauri/Cargo.lock ]; then
+            echo 'Cargo.lock present: verifying it is current (--locked check)'
+            cargo metadata --locked --format-version 1 --manifest-path src-tauri/Cargo.toml > /dev/null
+          else
+            echo 'No Cargo.lock yet: exact crate pins in Cargo.toml are the determinism mechanism (see OPERATIONS §15.8)'
+          fi
+          cd src-tauri
+          cargo tauri build --bundles pacman
+          cd /work
+          # The bundler writes the .tar.gz (data/ tree only) plus sibling
+          # PKGBUILD + .SRCINFO files beside it — the archive does NOT
+          # contain the PKGBUILD. makepkg extracts the archive itself
+          # into srcdir, so never pre-extract it here. Paths below are
+          # absolute: the script changes directory before makepkg runs.
+          ARCHIVE=$(echo /work/src-tauri/target/release/bundle/pacman/*.tar.gz)
+          echo "pacman archive: $ARCHIVE"
+          [ -f "$ARCHIVE" ]
+          BUNDLE_DIR=$(dirname "$ARCHIVE")
+          ls -l "$BUNDLE_DIR/"
+          [ -f "$BUNDLE_DIR/PKGBUILD" ]
+          [ -f "$BUNDLE_DIR/.SRCINFO" ]
+          rm -rf /tmp/sonora-pkgbuild
+          mkdir -p /tmp/sonora-pkgbuild
+          cp "$ARCHIVE" "$BUNDLE_DIR/PKGBUILD" "$BUNDLE_DIR/.SRCINFO" /tmp/sonora-pkgbuild/
+          cd /tmp/sonora-pkgbuild
+          ls -l
+          cat PKGBUILD
+          cat .SRCINFO
+          makepkg --noconfirm
+          ls -l ./*.pkg.tar.zst
+          mkdir -p /work/dist
+          cp ./*.pkg.tar.zst /work/dist/
+          cp "$ARCHIVE" /work/dist/
+          # PKGBUILD/.SRCINFO must reach dist/ or the claimed artifact
+          # upload is empty: the bundler writes them beside the
+          # archive, never inside it. Copy, do not move: makepkg
+          # already consumed the copies in this directory.
+          cp PKGBUILD .SRCINFO /work/dist/
+          cd /work/dist
+          PKGFILE=$(ls *.pkg.tar.zst)
+          sha256sum "$PKGFILE" > "$PKGFILE.sha256"
+          cat "$PKGFILE.sha256"
+          BUILDER_EOS
+          chmod +x "$RUNNER_TEMP/ci-scripts/"*.sh
+          ls -l "$RUNNER_TEMP/ci-scripts/"
+      - name: Build and validate in Arch Linux container
+        run: |
+          docker run --rm \
+            -v "$GITHUB_WORKSPACE:/work" \
+            -v "$RUNNER_TEMP/ci-scripts:/ci-scripts:ro" \
+            -w /work \
+            archlinux/archlinux:latest \
+            bash /ci-scripts/arch-root.sh
+      - name: Assert PKGBUILD files reached dist
+        run: |
+          ls -l dist/
+          test -f dist/PKGBUILD || { echo 'BUG: PKGBUILD was not copied into dist/'; exit 1; }
+          test -f dist/.SRCINFO || { echo 'BUG: .SRCINFO was not copied into dist/'; exit 1; }
+          test -n "$(ls dist/*.pkg.tar.zst)" || { echo 'BUG: no .pkg.tar.zst in dist/'; exit 1; }
+      - name: Upload artifacts
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: SONORA-linux-pacman
+          # Explicit list: the `dist/*` glob excludes the dotfile .SRCINFO,
+          # which the release job requires. Keep every dist/ file named here.
+          path: |
+            dist/PKGBUILD
+            dist/.SRCINFO
+            dist/*.pkg.tar.zst
+            dist/*.tar.gz
+            dist/*.sha256
+          if-no-files-found: error
+          # upload-artifact v4 ignores hidden files by default even when
+          # they are listed explicitly, so .SRCINFO needs this opt-in
+          # (action README for v4.6.2). The path list above is explicit,
+          # so no unrelated hidden file can be swept into the artifact.
+          include-hidden-files: true
+          retention-days: 30
+
+  cargo-lock:
+    name: Generate + commit Cargo.lock (guarded)
+    if: (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && (github.ref == 'refs/heads/release/desktop-distribution' || github.ref == 'refs/heads/main')
+    runs-on: ubuntu-22.04
+    timeout-minutes: 30
+    permissions:
+      contents: write
+    steps:
+      - name: Check out
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+      - name: Install stable Rust
+        uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1 (stable)
+        with:
+          toolchain: stable
+      - name: Generate Cargo.lock when absent or stale, commit back ([skip ci])
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          # cargo metadata --locked verifies the lockfile against the manifests
+          # without re-resolving. `cargo generate-lockfile` rebuilds the resolve
+          # against the live index (broke on PR #16 when memchr 2.8.4 was
+          # published), and --offline fails on fresh runners with an empty
+          # registry cache ("no matching package named serde"). metadata --locked
+          # errors only when the lockfile is stale against Cargo.toml.
+          # The guard is not weakened.
+          if [ -f src-tauri/Cargo.lock ]; then
+            echo 'Cargo.lock exists: checking currency (--locked).'
+            if cargo metadata --locked --format-version 1 --manifest-path src-tauri/Cargo.toml > /dev/null; then
+              echo 'Cargo.lock is current: nothing to commit.'
+              exit 0
+            fi
+            echo 'Cargo.lock is stale: regenerating.'
+          else
+            echo 'Cargo.lock absent: generating.'
+          fi
+          cargo generate-lockfile --manifest-path src-tauri/Cargo.toml
+          git status --short -- src-tauri/Cargo.lock
+          if [ -n "$(git status --porcelain -- src-tauri/Cargo.lock)" ]; then
+            git config user.name 'github-actions[bot]'
+            git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+            git add src-tauri/Cargo.lock
+            git commit -m '[skip ci] chore: generate Cargo.lock for reproducible desktop builds' -m 'Generated by cargo generate-lockfile (stable Rust). Committed only when absent or stale; the build workflows verify it with --locked on later runs.'
+            git push origin "HEAD:${{ github.ref_name }}"
+          else
+            echo 'generate-lockfile produced no change: nothing to commit.'
+          fi
+
+  release:
+    name: Publish GitHub Release
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-22.04
+    permissions:
+      contents: write
+    steps:
+      - name: Check out
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+      - name: Download artifacts
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: SONORA-linux-pacman
+          path: artifacts
+      - name: Create release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          ls -l artifacts/
+          test -f artifacts/PKGBUILD || { echo 'PKGBUILD missing from artifacts'; exit 1; }
+          test -f artifacts/.SRCINFO || { echo '.SRCINFO missing from artifacts'; exit 1; }
+          PKGFILE=$(ls artifacts/*.pkg.tar.zst | head -n 1 | xargs basename)
+          echo "package file: $PKGFILE"
+          RELEASE_NOTES="SONORA desktop shell (Tauri 2 + WebKitGTK), version $GITHUB_REF_NAME, Arch Linux only.
+
+          Install: sudo pacman -U ./$PKGFILE (uses the host GTK/WebKitGTK/GStreamer libraries and plugins; no bundled runtime). Uninstall: sudo pacman -Rns sonora-bin. The SHA256 sidecar and the PKGBUILD + .SRCINFO files are attached alongside the package.
+
+          Status: the Worker CORS exception for the desktop origin is deployed. The real desktop Origin header has never been observed and catalog loading inside the desktop app on Arch is still unverified — see docs/OPERATIONS.md §15.2."
+          if gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
+            gh release upload "$GITHUB_REF_NAME" artifacts/PKGBUILD artifacts/.SRCINFO artifacts/*.pkg.tar.zst artifacts/*.tar.gz artifacts/*.sha256 --clobber
+            gh release edit "$GITHUB_REF_NAME" --draft=false
+          else
+            gh release create "$GITHUB_REF_NAME" \
+              --title "SONORA Desktop $GITHUB_REF_NAME (Arch Linux)" \
+              --notes "$RELEASE_NOTES" \
+              --prerelease \
+              artifacts/PKGBUILD artifacts/.SRCINFO artifacts/*.pkg.tar.zst artifacts/*.tar.gz artifacts/*.sha256
+          fi

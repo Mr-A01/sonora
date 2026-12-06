@@ -92,7 +92,7 @@ test('desktop staging copies only player files, never the worker or docs', () =>
   assert.ok(!script.includes('docs/'), 'docs are never staged');
   const conf = JSON.parse(read('src-tauri/tauri.conf.json'));
   assert.equal(conf.build.frontendDist, '../desktop/dist');
-  assert.deepEqual(conf.bundle.targets, ['appimage']);
+  assert.deepEqual(conf.bundle.targets, ['pacman', 'deb', 'appimage', 'app']);
   assert.ok(!('plugins' in conf), 'no plugin surface in the config');
   const caps = JSON.parse(read('src-tauri/capabilities/default.json'));
   assert.deepEqual(caps.permissions, [], 'capabilities grant no permissions');

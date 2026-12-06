@@ -1,0 +1,163 @@
+# SONORA Windows portable EXE (Tauri 2 + WebView2).
+#
+# Windows only, x86_64 only. The deliverable is the genuine release
+# executable (target/release/sonora.exe) collected as a portable
+# artifact with a SHA256 sidecar. No NSIS/MSI installer is built:
+# bundle.windows has no nsis/wix section on purpose, and the build
+# runs with --no-bundle so the bundler never runs and no installer
+# target is attempted. (--bundles app is NOT a valid Windows bundle
+# type: the CLI only accepts msi/nsis there, and run #8 on c62b4e1
+# failed in 0s on argument validation with exactly that error,
+# before any build work happened. --no-bundle still compiles the
+# release binary, runs beforeBuildCommand, and embeds frontendDist;
+# it only skips the installer/bundling step.)
+#
+# WebView2 honesty: the exe is NOT standalone. It needs the system
+# Microsoft Edge WebView2 runtime: preinstalled on Windows 11 and
+# present on most updated Windows 10 systems. On a machine without
+# it the app cannot render and the user must install the Evergreen
+# WebView2 Runtime from Microsoft. bundle.windows.webviewInstallMode
+# (downloadBootstrapper) only affects installer builds; no installer
+# runs for the portable exe, so nothing downloads WebView2 for it.
+# A fixed-version runtime bundle (+~180 MB) was rejected as
+# disproportionate for this app; see docs/OPERATIONS.md §15.6.
+# The .exe icon (.ico) is generated in CI from the existing RGBA PNGs
+# with `cargo tauri icon`; no .ico file is committed. The .ico is
+# required: tauri-build 2.8.0 compiles a Windows resource file during
+# `cargo build` and fails the build when src-tauri/icons/icon.ico
+# is missing (run #11). The bundler never runs (--no-bundle), so
+# the generated .ico is used only by the build script's resource file.
+#
+# No launch smoke test is claimed: a GUI app cannot be meaningfully
+# smoke-tested on a headless runner, and no Windows machine was
+# available here. Verification here is: the exe exists, is a real PE
+# (MZ header), is non-trivial in size, and carries a SHA256 sidecar.
+# Running it on a real Windows machine with and without WebView2
+# remains the owner's step (see OPERATIONS §15.6 checklist).
+#
+# Triggers: pushes to release/desktop-distribution and main, v* tags,
+# PRs to main, manual dispatch. No production secrets are used.
+# No pages concurrency group is used.
+#
+# NOTE: this file cannot be pushed through the GitHub API (403 on
+# .github/workflows/* paths). It must be applied through the GitHub
+# web UI before CI can run. Until then, no Windows artifact may be
+# claimed.
+
+name: SONORA Windows (portable EXE)
+
+on:
+  push:
+    branches: [release/desktop-distribution, main]
+    tags: ['v*']
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Build portable Windows EXE + SHA256
+    runs-on: windows-2022
+    timeout-minutes: 60
+    steps:
+      - name: Check out
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+      - name: Set up Node.js
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: '22'
+      - name: Run frontend tests
+        run: node --test tests/*.test.js
+      - name: Install stable Rust
+        uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1 (stable)
+        with:
+          toolchain: stable
+          targets: x86_64-pc-windows-msvc
+      # cargo metadata --locked verifies the lockfile against the manifests
+      # without re-resolving. `cargo generate-lockfile` rebuilds the resolve
+      # against the live index (broke on PR #16 when memchr 2.8.4 was
+      # published), and --offline fails on fresh runners with an empty
+      # registry cache ("no matching package named serde"). metadata --locked
+      # errors only when the lockfile is stale against Cargo.toml.
+      # The guard is not weakened.
+      - name: Verify Cargo.lock currency when a lockfile exists
+        shell: pwsh
+        run: |
+          if (Test-Path src-tauri/Cargo.lock) {
+            Write-Host 'Cargo.lock present: verifying it is current (--locked check)'
+            cargo metadata --locked --format-version 1 --manifest-path src-tauri/Cargo.toml > $null
+            if ($LASTEXITCODE -ne 0) { throw 'Cargo.lock is not current: cargo metadata --locked failed' }
+          } else {
+            Write-Host 'No Cargo.lock yet: exact crate pins in Cargo.toml are the determinism mechanism (see OPERATIONS §15.8)'
+          }
+      - name: Install Tauri CLI (pinned, never ^2)
+        run: cargo install tauri-cli --version "=2.13.0"
+      - name: Stage the player
+        run: node scripts/stage-desktop.mjs
+      - name: Assert the staged frontend exists (fail fast, with evidence)
+        shell: pwsh
+        run: |
+          if (-not (Test-Path desktop/dist/index.html)) {
+            if (Test-Path desktop) { Get-ChildItem desktop -Recurse | Format-Table FullName, Length }
+            throw 'staged frontend missing: desktop/dist/index.html not found after staging'
+          }
+          Get-ChildItem desktop/dist | Format-Table Name, Length
+          Write-Host 'staged frontend present: desktop/dist/index.html'
+      - name: Generate Windows icon (.ico) from the existing PNG
+        shell: pwsh
+        # tauri-build 2.8.0 (build script, runs inside `cargo build`)
+        # REQUIRES an .ico on Windows targets: it reads the first .ico
+        # in bundle.icon, else src-tauri/icons/icon.ico, and errors when
+        # the file is missing, failing the build. The repo ships only
+        # RGBA PNGs, so generate the .ico in this ephemeral checkout
+        # from the existing 512x512 PNG with the Tauri-native generator.
+        # The file is never committed. The bundler never runs
+        # (--no-bundle), so this .ico is used only by the build script.
+        run: |
+          cargo tauri icon icons/icon-512.png --output src-tauri/icons
+          if ($LASTEXITCODE -ne 0) { throw 'cargo tauri icon failed' }
+          if (-not (Test-Path src-tauri/icons/icon.ico)) { throw 'icon.ico was not generated' }
+          Write-Host 'icon.ico generated for the Windows build'
+      - name: Build (portable exe only, no bundle, no installer)
+        working-directory: src-tauri
+        shell: pwsh
+        # Re-stage immediately before cargo: the staging script resolves
+        # its root from its own path, so this guarantees desktop/dist
+        # exists at cargo start from a known working directory and does
+        # not depend on the beforeBuildCommand hook cwd on Windows.
+        # The hook still runs inside the CLI as well; this is idempotent.
+        run: |
+          node ../scripts/stage-desktop.mjs
+          if ($LASTEXITCODE -ne 0) { throw 'staging failed before cargo tauri build' }
+          cargo tauri build --no-bundle
+      - name: Verify the genuine release executable
+        shell: pwsh
+        run: |
+          $exe = 'src-tauri/target/release/sonora.exe'
+          if (-not (Test-Path $exe)) { throw "missing $exe" }
+          $item = Get-Item $exe
+          Write-Host "exe size bytes: $($item.Length)"
+          if ($item.Length -lt 100000) { throw 'exe is suspiciously small; refusing to ship it' }
+          $magic = Get-Content -AsByteStream -TotalCount 2 -Path $exe
+          if (-not ($magic[0] -eq 77 -and $magic[1] -eq 90)) { throw 'exe does not start with the MZ PE header' }
+          Write-Host 'PE header (MZ) confirmed; WebView2 runtime is a host requirement, not bundled (see workflow header).'
+      - name: Stage portable artifact + SHA256 sidecar
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path dist-windows | Out-Null
+          $name = 'SONORA-0.1.1-windows-x64-portable.exe'
+          Copy-Item src-tauri/target/release/sonora.exe "dist-windows/$name"
+          $hash = (Get-FileHash -Algorithm SHA256 "dist-windows/$name").Hash.ToLower()
+          "$hash  $name" | Out-File -Encoding ascii "dist-windows/$name.sha256"
+          Get-ChildItem dist-windows | Format-Table Name, Length
+          Get-Content "dist-windows/$name.sha256"
+      - name: Upload artifacts
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: SONORA-windows-x64-portable
+          path: dist-windows/*
+          if-no-files-found: error
+          retention-days: 30

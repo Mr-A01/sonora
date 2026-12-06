@@ -82,7 +82,7 @@ Never edit an applied migration. Add `0006_*.sql` (or the next free number).
 | Var | Default in repo | Meaning |
 |---|---|---|
 | `PUBLIC_WORKER_URL` | deployed Worker origin | Deployed Worker origin, no trailing slash. Used for webhook registration, the Dropbox redirect URI, and as the origin prefix for manifest `file`/`cover` URLs. |
-| `ALLOWED_ORIGINS` | `https://mhdlabs.github.io,https://mr-a01.github.io,tauri://localhost` | Comma-separated exact origins allowed CORS headers on public routes. The desktop webview's opaque `Origin: null` is handled separately in code, scoped to the public read endpoints only (see §15.2). |
+| `ALLOWED_ORIGINS` | `https://mhdlabs.github.io,https://mr-a01.github.io,tauri://localhost` | Comma-separated exact origins allowed CORS headers on public GET routes. The value in `wrangler.jsonc` is the truth; this table previously listed only the first origin. |
 | `METADATA_MODEL` | *(not set)* | Optional Workers AI model override for metadata cleanup. When unset, the default in `src/services/ai.js` is used. |
 
 No other variables exist. In particular there is no variable for any other
@@ -498,20 +498,28 @@ need a schema rollback, and rolling back does not lose D1 data. Do not
 drop these tables or columns in a cleanup without an explicit migration
 and a backup, and do not build new features on them.
 
-## 15. Desktop application (Tauri 2, Linux AppImage) — scaffolding only
+## 15. Desktop application (Tauri 2, Windows, Android, and Linux packages)
 
-Status: scaffolding was added but **no AppImage was built** in the
-environment where this change was made (no `cargo`/Rust toolchain, no
-Tauri CLI run). Re-verified during the hardening review: `cargo` and
-`rustc` are both `command not found`, and `pkg-config` reports
-`webkit2gtk-4.1` and `gtk+-3.0` as not found, so `cargo tauri build`
-cannot run here at all. Do not claim a release artifact, size, or compatibility
-result until a real build has run. The staging script was run and
-verified in the same review: `desktop/dist/` contained exactly the 16
-player files (index, 3 CSS, 5 JS, 4 icons, manifest, `sw.js`,
-`audio/manifest.json`) and no Cloudflare Worker source or
-documentation. The procedure below is the intended one; verify each
-step on the build machine.
+Status: the shell is complete on branch `release/desktop-distribution`
+(version `0.1.1`): `src-tauri/` config, RGBA icon set, empty plugin
+capabilities, staging script, a shared library entry point for
+mobile (`src-tauri/src/lib.rs`), and CI workflows that build a
+Windows portable EXE, four Android APKs, a native Arch package, a
+DEB, and an AppImage, each with a SHA256 sidecar. The workflow files
+cannot be pushed through the GitHub API (403 on workflow paths);
+they must be applied through the GitHub web UI before CI can run.
+The RGBA icons cannot be pushed through the API either (binary
+files); they are uploaded through the web UI from the verified
+local copies. The bundler derives platform icons (including the
+Windows `.ico`) from the existing RGBA PNGs, so no icon file is
+invented or committed for any platform.
+**No artifact is claimed until a CI run is green and the artifact
+has passed its own validation (metadata, ABI or control-file
+checks, install/remove cycle where applicable).** The first build
+is the CI run, not a local build. Filenames in this section that
+CI has not yet observed are marked provisional; the CI jobs rename
+or assert them, and this section is corrected after the first
+green runs if the bundler names anything differently.
 
 ### 15.1 What it is
 
@@ -519,49 +527,523 @@ Tauri 2 is a native shell around the system WebView. On Linux that is
 WebKitGTK — the desktop app is not a fully native widget UI and does
 not eliminate system runtime dependencies. The frontend is the same
 static player; `scripts/stage-desktop.mjs` copies only the maintained
-player files into generated `desktop/dist/`, which
-`src-tauri/tauri.conf.json` packages as `frontendDist`. No backend
-secrets are embedded; cloud features use the configured `SONORA_API`
-value (empty by default, as on the web).
+player files (`index.html`, `css/`, `js/`, `icons/`,
+`manifest.webmanifest`, `sw.js` — 15 files) into generated
+`desktop/dist/`, which `src-tauri/tauri.conf.json` packages as
+`frontendDist`. No backend secrets are embedded. `index.html` sets
+`window.SONORA_API` to the production Worker origin, so the desktop
+player uses the same published catalog as the website. No plugins are
+granted (`capabilities/default.json` has empty permissions): local
+files use the browser file input and object URLs, exactly as on the
+web. The service worker cannot register from the `tauri://` custom
+scheme; registration is guarded and failure-tolerant, so this is a
+no-op in the desktop app rather than an error.
 
-### 15.2 Prerequisites (build machine)
+The native package uses the host system for everything it can: the
+installed binary links against the host GTK 3, WebKitGTK 4.1, GLib
+and GStreamer libraries, and GStreamer discovers the host plugin
+modules in `/usr/lib/gstreamer-1.0`. The package bundles no GTK,
+WebKitGTK, or GStreamer runtime libraries. The single exception is
+Tauri's own `asset://` media plugin (`libgsttauriasset.so`, shipped by
+Tauri 2.13 in the bundle at `/usr/lib/SONORA/gstreamer-1.0/`), which
+the Tauri runtime loads in addition to the system plugin path so
+WebKitGTK can play `asset://` media. It is one plugin module, not a
+duplicate GStreamer runtime.
 
-- Rust toolchain (`rustup`, stable) and the Tauri CLI
-  (`cargo install tauri-cli --version "^2"` or `npx @tauri-apps/cli`).
-- Node.js (for the staging script only; no frontend bundler).
-- Linux system packages for Tauri 2 / WebKitGTK 4.1, e.g. on Debian/Ubuntu:
-  `libwebkit2gtk-4.1-dev`, `libgtk-3-dev`, `libayatana-appindicator3-dev`,
-  `librsvg2-dev`, `libsoup-3.0-dev`, `build-essential`, `pkg-config`.
-  Exact package names vary by distribution — check the Tauri 2 Linux
-  prerequisites for the target distribution before building.
-- Build on an appropriately old, supported baseline (e.g. an older
-  Ubuntu LTS) if broad glibc compatibility is wanted; an AppImage built
-  against a new glibc will not run on older systems. WebKitGTK itself
-  remains a runtime dependency of the AppImage host system.
+### 15.2 Online catalog: CORS decision made and deployed
 
-### 15.3 Build
+On Linux the Tauri webview origin is `tauri://localhost`, an opaque
+origin. The Worker answers opaque-origin (`Origin: null`) requests on
+the public read endpoints only — `/api/manifest.json` and
+`/api/media/*` — with `Access-Control-Allow-Origin: null`, no
+credentials, and read-only methods; the literal `tauri://localhost`
+origin is allowlisted in `ALLOWED_ORIGINS` for engines that send it.
+This was merged to the upstream repository (PR #15, merge commit
+`5e35653`) and deployed (Worker version `7cb54f04`); the `Origin:
+null` preflight was verified live (HTTP 204 +
+`Access-Control-Allow-Origin: null`; an unlisted origin gets no CORS
+headers). The webhook, signed-preview, health, and OAuth routes never
+get null-origin headers.
+
+What is still unverified: the real `Origin` header sent by the
+desktop build has never been observed, and the catalog has not yet
+been seen loading inside the desktop app on Arch. Do not claim the
+online catalog works in the desktop app until it has been verified
+in a real build on the target machine. The Android origin above is
+established from framework and configuration evidence, but live
+confirmation inside a real Android build (catalog loads, a track
+plays) is still the owner's retest. Local-file playback and the
+full EQ/DSP engine are unaffected, since they never touch the
+network.
+
+Origin-observation checklist (owner step, one per platform; no
+Worker code changes are authorized for this; observation only,
+recorded here so a later CORS decision, if one is ever needed, is
+based on observed values):
+
+1. Run the real built app for the platform (Arch package, DEB,
+   AppImage, Windows EXE, Android APK) on its target machine.
+2. Open the player and watch the request the app sends to
+   `GET /api/manifest.json` (device logs, proxy, or the Worker
+   `wrangler tail` output). Record the exact `Origin` header value
+   sent, or record that no `Origin` header was sent.
+3. Record whether the catalog loaded, and whether a track played
+   with seeking. If the catalog did not load, record the exact
+   response status and whether CORS headers were present.
+4. The Windows (WebView2/Chromium) origin is UNKNOWN and must not
+   be assumed to equal `tauri://localhost` or `null`. The Android
+   origin is established from Tauri framework evidence as
+   `http://tauri.localhost` (see the paragraph above), but the
+   exact header from a real Android build has still not been
+   observed in a request: record it on the retest. Until each
+   platform's catalog loading is confirmed inside a real build,
+   that platform's online catalog stays unverified, even if
+   another platform already works.
+
+Why the earlier AppImage failed: it bundled core GStreamer libraries
+without the plugin modules and rewrote the plugin search path, so
+WebKitGTK's media backend could not find elements (`appsrc`,
+`autoaudiosink`, `giostreamsrc`, `decodebin`) and logged GLib/GStreamer
+criticals in its subprocesses. The native package does not rewrite any
+plugin path and does not bundle the runtime, so the host plugins
+resolve normally. The AppImage target is now built again, with
+`bundleMediaFramework: false` and a CI regression check that fails
+the job if any GStreamer runtime library is bundled (see §15.5).
+The DEB target likewise declares the host runtime as package
+dependencies instead of bundling it.
+
+Android origin, established from framework evidence: Tauri v2
+serves the app from `http://tauri.localhost` on Android and
+Windows (system WebViews cannot serve custom schemes), so the
+Android app sends `Origin: http://tauri.localhost`, which was not
+in `ALLOWED_ORIGINS` and the manifest fetch was CORS-blocked,
+leaving the library empty while the website worked. Both
+`http://tauri.localhost` and the opt-in `https://tauri.localhost`
+variant are now allowlisted in `cloud/worker/wrangler.jsonc`
+alongside `tauri://localhost`; the allowlist check stays an exact
+match and no other origin gains access. This is code and framework
+evidence, not a live observation: the exact `Origin` header from a
+real Android build has still not been observed in a request, and
+catalog loading inside the Android app is confirmed only by the
+owner's retest. IMPORTANT: the Worker reads `ALLOWED_ORIGINS`
+from its deployed configuration, so the Android fix takes effect
+only after a production redeploy from the upstream main branch
+(see §5); deploying the fork or merging the branch alone does
+not change the live Worker.
+
+### 15.3 Prerequisites (build machine)
+
+- Rust toolchain (stable, version 1.92 or newer — the minimum for
+  Tauri CLI 2.13) and the Tauri CLI pinned to the first release whose
+  pinned tauri-bundler (2.11.0) ships the `pacman` target:
+  `cargo install tauri-cli --version "=2.13.0"`.
+  `src-tauri/Cargo.toml` pins the crates exactly (`tauri` to `=2.13.0`,
+  `tauri-build` to `=2.8.0`) for the same reason; there is no
+  `Cargo.lock` in the repository, so the pins keep the CI build
+  deterministic. The CLI version number is not the framework crate
+  version: `tauri-build` has no 2.13.0 release (2.8.0 is the latest
+  2.x, and the version `tauri` 2.13.0 itself requires via `^2.8.0`),
+  so the two crates pin to different versions.
+- Node.js (for the staging script and frontend tests only; no
+  frontend bundler). Desktop CI uses Node 22; the Cloudflare
+  workflow uses Node 24; both run the frontend suites. Local
+  Worker work still needs Node 22.5 or newer (`node:sqlite` in
+  the Worker tests), so Node 22 in a desktop workflow is not a
+  claim that Node 20 or plain Node 22 runs the Worker tests.
+- Windows build machine: Visual Studio Build Tools (MSVC + Windows
+  SDK) and the WebView2 runtime for testing; the CI job runs on
+  `windows-2022` and uses the preinstalled Rust toolchain.
+- Android build machine: JDK 17, the Android SDK command-line
+  tools, platform `android-34`, build-tools `34.0.0`, NDK
+  `27.0.12077973`, and the four Rust Android targets (CI installs
+  exactly this set; see `.github/workflows/android.yml`). The
+  Android SDK versions are pinned inputs to that workflow and are
+  confirmed or corrected from its first run log, not from memory.
+- Arch Linux system packages for Tauri 2 / WebKitGTK 4.1 (Arch does
+  not split `-dev` packages; the runtime packages ship the headers):
+  `base-devel`, `rust`, `nodejs`, `webkit2gtk-4.1`, `gtk3`,
+  `gstreamer`, `gst-plugins-base`, `gst-plugins-good`,
+  `gst-plugins-bad`, `gst-libav`, `librsvg`, plus
+  `xorg-server-xvfb` and `desktop-file-utils` for the CI smoke test
+  and desktop-entry validation. CI installs exactly this set in an
+  `archlinux/archlinux` container.
+- `makepkg` (from `base-devel`) runs as a non-root user; CI creates a
+  `builder` user for it. Never run `makepkg` as root.
+
+### 15.4 Build, CI, and release
+
+Local build on Arch (after checking out the branch):
 
 ```bash
+node --test tests/*.test.js
 node scripts/stage-desktop.mjs
 cd src-tauri
-cargo tauri build --target appimage   # or: cargo tauri build (AppImage is the configured target)
+cargo tauri build   # pacman target only, per tauri.conf.json
+# -> src-tauri/target/release/bundle/pacman/SONORA_0.1.1_x86_64.tar.gz
+# (data/ tree only; sibling PKGBUILD + .SRCINFO in the same dir; NOT a ready package)
 ```
 
-Record: the produced `.AppImage` path, its byte size, executable
-permission (`ls -l`), and the result of launching it on the baseline
-system (window opens, local file picker works, remote catalog plays
-with `SONORA_API` set, DSP controls respond in WebKitGTK). Only then
-attach it to a release. Do not use a remote website URL as the
-production frontend: the app must bundle its local assets.
+```bash
+mkdir -p /tmp/sonora-pkgbuild
+cp src-tauri/target/release/bundle/pacman/SONORA_0.1.1_x86_64.tar.gz src-tauri/target/release/bundle/pacman/PKGBUILD src-tauri/target/release/bundle/pacman/.SRCINFO /tmp/sonora-pkgbuild/
+cd /tmp/sonora-pkgbuild
+makepkg --noconfirm   # as a non-root user; never run makepkg as root (it extracts the archive itself)
+# -> sonora-bin-0.1.1-1-x86_64.pkg.tar.zst
+sudo pacman -U ./sonora-bin-0.1.1-1-x86_64.pkg.tar.zst
+```
 
-### 15.4 Runtime dependencies (to document with the release)
+Targets semantics (read before changing any workflow): the config
+`bundle.targets` is the union `["pacman", "deb", "appimage", "app"]`.
+No CI job relies on the union: every job passes an explicit
+`--bundles` selection, so each job produces only its own format and
+the pacman job's output is identical to the pacman-only era. The
+union exists so a local `cargo tauri build` without flags still
+offers every configured format on the platform it runs on (the
+bundler silently skips formats that do not apply to the host OS).
+Do not add `nsis`, `msi`, `rpm`, `dmg`, or `updater` to the union
+without a matching decision in this section: those formats are
+deliberately not shipped in this milestone.
 
-WebKitGTK 4.1 runtime libraries, GTK 3, and a compatible glibc are
-required on the host; the AppImage does not bundle all of them.
-List the exact libraries observed on the tested baseline in the
-release notes. Windows/Android targets are intentionally not built;
-the frontend/backend separation and minimal permissions keep them
-possible later without rework.
+CI jobs and their `--bundles` selections:
+
+| Workflow | Runner | Selection | Artifacts (each + `.sha256`) |
+|---|---|---|---|
+| `arch-linux.yml` | Arch container on `ubuntu-22.04` | `--bundles pacman` | `SONORA-linux-pacman`: `.pkg.tar.zst`, the bundler `.tar.gz`, `PKGBUILD`, `.SRCINFO` |
+| `linux-deb-appimage.yml` | `ubuntu-22.04` | `--bundles deb,appimage` | `SONORA-linux-deb`: `.deb`; `SONORA-linux-appimage`: `.AppImage` |
+| `windows.yml` | `windows-2022` | `--bundles app` | `SONORA-windows-x64-portable`: renamed portable `.exe` (see §15.6) |
+| `android.yml` | `ubuntu-22.04` | Android builds (no desktop bundles) | `SONORA-android-universal`, `SONORA-android-arm64`, `SONORA-android-armv7`, `SONORA-android-x86_64` (see §15.7) |
+| `cargo-lock.yml` | `ubuntu-22.04`, dispatch only | none (lockfile generation) | no artifacts; commits `src-tauri/Cargo.lock` (see §15.8) |
+
+All five workflows trigger on pushes to `release/desktop-distribution`
+and `main`, on `v*` tags, and on PRs to `main`, plus manual dispatch,
+except `cargo-lock.yml`, which is dispatch-only. All use
+`contents: read` by default, pinned action SHAs, and
+`if-no-files-found: error` on every upload. No workflow in this
+section uses a pages concurrency group, and none deploys the Worker
+(the deploy gate in `cloudflare-production.yml` is untouched).
+
+CI (`arch-linux.yml`, Linux only): the `build` job runs the frontend
+tests on the runner, then a real Arch Linux container (Docker on the
+Ubuntu runner) that installs the §15.3 packages, installs the pinned
+Tauri CLI, stages the player, builds the `pacman` bundle, runs
+`makepkg` as the `builder` user, and validates the result:
+`pacman -Qip` metadata and dependency list, full file list, `ldd`
+with no missing libraries, exactly one bundled `.so` (the Tauri
+`asset://` plugin), desktop entry + icons present,
+`desktop-file-validate` clean, required GStreamer elements
+discoverable (`appsrc`, `autoaudiosink`, `giostreamsrc`, `decodebin`,
+`faad`, `avdec_mp3`, `flacdec`, `wavparse`, `pulsesink`), a real
+install under Xvfb with a launch smoke test, and a clean
+`pacman -Rns` removal. The builder script copies the `.pkg.tar.zst`,
+the bundler `.tar.gz`, and the sibling `PKGBUILD` + `.SRCINFO` into
+`dist/`, and the job asserts all four are present before uploading:
+the bundler never puts the PKGBUILD inside the archive, so without
+that copy the claimed PKGBUILD artifact was never uploaded. The
+`release` job runs only on `v*` tags: it downloads those artifacts,
+derives the package filename from the actual `.pkg.tar.zst` in the
+artifact set (never a hardcoded filename), and attaches them to the
+release for the tag (creating the release if the web UI did not).
+No production secrets are used anywhere in the file. To release:
+apply the workflow files, wait for green `build` runs on the
+branch, merge into `main`, then create tag `v0.1.1` from the merge
+commit.
+
+Release assembly and checksums: every distributable file ships
+with a SHA256 sidecar written by the job that produced it
+(`<file>.sha256`, `sha256sum` format). A release is assembled only
+from green CI artifacts for the tagged commit; the release notes
+name each file as built (the pacman notes derive the package
+filename at release time). Verify a download with
+`sha256sum -c <file>.sha256` (Linux) or the hash published
+alongside the asset before running it. No checksum is ever typed
+by hand into docs: if a checksum appears in a release note, it was
+copied from the CI sidecar output.
+
+Record for every release: the CI run URL, the produced package name
+and byte size, its SHA256, the `pacman -Qip` output, and the result of
+launching it on the target system (window opens, local file picker
+works, DSP controls respond in WebKitGTK, the remote catalog loads and
+plays, seek works). Only then is the release announced.
+Do not use a remote website URL as the production frontend: the app
+must bundle its local assets.
+
+### 15.5 Runtime dependencies (declared in the package)
+
+`src-tauri/tauri.conf.json` (`bundle.linux.pacman.depends`) declares exactly:
+`glib2`, `gstreamer`, `gst-libav`, `gst-plugins-bad`,
+`gst-plugins-base`, `gst-plugins-good`, `gtk3`, `webkit2gtk-4.1`.
+The bundler writes these verbatim into the generated PKGBUILD's
+`depends` array (and `.SRCINFO`); no post-processing of the generated
+PKGBUILD is applied. A top-level `bundle.pacman` key is invalid — the
+config parser rejects it — so the settings must stay under
+`bundle.linux.pacman`.
+Rationale: `gtk3` + `webkit2gtk-4.1` are the WebKitGTK shell;
+`gstreamer` + `gst-plugins-base` provide `decodebin` and the core
+audio elements; `gst-plugins-good` provides FLAC/WAV demuxing and
+PulseAudio output; `gst-plugins-bad` provides AAC (`faad`) decoding;
+`gst-libav` provides FFmpeg-based MP3/AAC decoding. WebKitGTK declares
+the plugin packages only as optional dependencies, so the SONORA
+package promotes them to required — without them, remote tracks in
+those formats cannot decode. The package name is `sonora-bin` (`-bin`
+suffix: a prebuilt binary package; it provides and conflicts with
+`sonora` by the bundler's default).
+
+The DEB package (`bundle.linux.deb`) declares the Ubuntu 22.04
+runtime names for the same stack: `libwebkit2gtk-4.1-0`,
+`libgtk-3-0`, `libglib2.0-0`, `libgstreamer1.0-0`,
+`gstreamer1.0-plugins-base`, `gstreamer1.0-plugins-good`,
+`gstreamer1.0-plugins-bad`, `gstreamer1.0-libav`. The CI job reads
+the real generated control file and asserts the webkit, GTK, and
+GStreamer entries; the exact control-file versions are whatever
+the bundler wrote and are never restated here. The AppImage
+declares no runtime dependencies in the bundle: with
+`bundleMediaFramework: false` it uses the host GTK, WebKitGTK, and
+GStreamer libraries and plugins. The shared GStreamer libraries stay out of the AppImage because the build step sets linuxdeploy's LINUXDEPLOY_EXCLUDED_LIBRARIES variable, since the flag alone does not stop linuxdeploy from deploying the libraries WebKitGTK links. FUSE (`libfuse2`) is a host
+requirement for running an AppImage directly (it is not bundled;
+CI smoke-tests the extracted AppRun so the runner does not need
+FUSE). RPM, macOS, and iOS targets are intentionally not built in
+this milestone.
+
+### 15.6 Windows portable EXE
+
+Deliverable: the genuine Tauri release executable
+(`src-tauri/target/release/sonora.exe`, x86_64), renamed in CI to
+`SONORA-0.1.1-windows-x64-portable.exe` (provisional name until
+the first green Windows run confirms the build output path), with
+a SHA256 sidecar. No installer is shipped: there is no NSIS or
+WiX configuration, and the user runs the EXE from any folder. The
+EXE is unsigned, so Windows SmartScreen will warn on first run;
+that is stated here rather than hidden, and no signing claim is
+made.
+
+WebView2 runtime requirement (honest statement): the EXE needs
+the system Microsoft Edge WebView2 runtime. It is preinstalled on
+Windows 11 and present on most updated Windows 10 systems. On a
+machine without it, the app cannot render: install the Evergreen
+WebView2 Runtime from Microsoft, then relaunch. The config value
+`bundle.windows.webviewInstallMode` (`downloadBootstrapper`,
+silent) applies only to installer builds; no installer runs for
+the portable EXE, so it downloads nothing. A fixed-version
+runtime bundle (about 180 MB of Chromium) was considered and
+rejected as disproportionate for this app; if offline machines
+without WebView2 become a real requirement, that decision is
+revisited with its size cost stated, not silently.
+
+Owner verification checklist (unverified until each item is
+recorded with its result):
+
+1. Download the EXE and its `.sha256` sidecar; verify the hash.
+2. Run it on Windows 11: the window opens, a local file plays,
+   DSP controls respond, the remote catalog loads and plays, seek
+   works. Record the observed `Origin` per §15.2.
+3. Repeat step 2 on a Windows 10 machine with WebView2 present,
+   and, if available, on a machine without WebView2: record the
+   exact failure or prompt shown, and that installing the
+   Evergreen runtime fixes it.
+
+### 15.7 Android APKs
+
+Deliverables: exactly four APKs, all version `0.1.1`,
+applicationId `com.mhdlabs.sonora`:
+
+| Artifact | ABI inside | Intended device class |
+|---|---|---|
+| `SONORA-android-universal` | `arm64-v8a`, `armeabi-v7a`, `x86_64` | any supported device (largest file) |
+| `SONORA-android-arm64` | `arm64-v8a` only | modern 64-bit ARM phones |
+| `SONORA-android-armv7` | `armeabi-v7a` only | 32-bit ARM devices, including the likely Galaxy S6 variant (see below) |
+| `SONORA-android-x86_64` | `x86_64` only | 64-bit x86 emulators and devices |
+
+No 32-bit x86 (`x86`/i686) APK is built or shipped; the CI job
+fails if any `lib/x86/` entry appears in any APK.
+
+How they are produced: `.github/workflows/android.yml` installs
+JDK 17, the Android SDK (platform `android-34`, build-tools
+`34.0.0`, NDK `27.0.12077973`), the Rust Android targets, and the
+pinned Tauri CLI. When `src-tauri/gen/android` is absent it runs
+`cargo tauri android init` (never hand-written Gradle or manifest
+files), prints the generated metadata lines to the run log, and
+commits the generated files back with `[skip ci]` so later runs
+build from the committed scaffolding. It then runs two
+`cargo tauri android build --apk` passes over
+`--target aarch64 --target armv7 --target x86_64`: one universal
+pass and one `--split-per-abi` pass. The generated
+`versionCode`, `minSdk`, `targetSdk`, and `compileSdk` values are
+whatever the generator wrote; they are recorded from the first
+green run log and from `aapt2 dump badging` output, and are not
+asserted here until then. The job asserts, from the real APKs:
+applicationId `com.mhdlabs.sonora`, versionName `0.1.1`, the ABI
+contents in the table above, and no `lib/x86/` entry.
+
+Mobile entry point: Android and iOS have no `main()`. The Tauri
+builder therefore also lives in `src-tauri/src/lib.rs` behind
+`#[cfg_attr(mobile, tauri::mobile_entry_point)]`, with
+`[lib] crate-type = ["staticlib", "cdylib", "rlib"]` in
+`src-tauri/Cargo.toml` (template convention, lib name `app_lib`).
+`src-tauri/src/main.rs` is the desktop binary entry point and is
+unchanged. The Android job fails fast if `lib.rs` or the
+`crate-type` line is missing. The first green Android run
+confirms that the generated Gradle project binds to the `app_lib`
+library name; if it does not, the run log says so and the fix
+belongs in the generated scaffolding, not in a guessed file.
+
+Signing: release APKs are signed in CI with `apksigner`
+(v1+v2+v3) only when the owner has provisioned all four secrets
+(`ANDROID_KEYSTORE_BASE64`, `ANDROID_KEYSTORE_PASSWORD`,
+`ANDROID_KEY_ALIAS`, `ANDROID_KEY_PASSWORD`). The keystore is
+decoded in the runner only, used once, and deleted in the same
+step; no key material is committed or logged. That real-signing
+path is unchanged by test signing.
+
+Test signing (temporary, for testing only): when any secret is
+absent, the job generates an ephemeral debug keystore inside the
+run (`keytool`, random password, deleted in the same step, never
+stored, never reused across runs) and signs all four APKs with
+`apksigner` (v1+v2+v3), printing `apksigner verify --print-certs`
+output including the certificate SHA-256 fingerprint so the
+tester can confirm identity. The staged APKs keep their canonical
+filenames and each artifact carries a `TEST-SIGNED.txt` marker
+stating the key is random per run. A test-signed APK is NOT a
+release signature and must never be described as signed or
+release-ready. Before installing a build signed with the real
+release key, uninstall the test-signed app: Android requires
+identical signatures for updates. The owner provisions the
+keystore (a new upload key, kept outside the repo); rotating it
+later requires re-signing, and already installed APKs signed
+with the old key cannot be updated in place by APKs signed with
+a new key.
+
+Galaxy S6 statement (verified vs assumed, kept separate): the
+Galaxy S6 (Exynos 7420) is 64-bit hardware, but Samsung shipped
+32-bit Android on the S6. The `armeabi-v7a` APK is therefore the
+LIKELY S6 variant; whether the 64-bit APK runs on a given S6 is
+UNVERIFIED and must not be claimed. Physical-device testing on
+the S6 remains the owner's step: install the `armeabi-v7a` APK,
+record whether it installs and launches, whether the catalog
+loads (record the observed origin per §15.2), and whether local
+and remote playback and seeking work.
+
+Android startup and independence fixes (December 2026, on the
+distribution branch): the player renders without waiting for the
+online catalog, the manifest fetch is bounded (12 s timeout, one
+retry, Retry button on failure), and the "Your files & imports"
+section, local playback, and direct online import work even when
+the catalog is empty or failed. See §15.10 for the behavior, the
+limits, and the observation marks.
+
+### 15.8 Cargo.lock and build determinism
+
+There is no `Cargo.lock` in the repository until real cargo
+generates one. The exact pins in `src-tauri/Cargo.toml`
+(`tauri =2.13.0`, `tauri-build =2.8.0`) are the determinism
+mechanism until then; do not loosen them. The lockfile lands
+through a guarded `cargo-lock` job in
+`.github/workflows/arch-linux.yml`: on pushes to
+`release/desktop-distribution` or `main` it installs Rust, runs
+`cargo generate-lockfile`, and commits ONLY `src-tauri/Cargo.lock`
+back with `[skip ci]` when the lockfile is absent or stale; when
+it is current, the job exits without committing. It never runs on
+pull requests or tags, so it cannot loop. The standalone
+dispatch-only workflow `.github/workflows/cargo-lock.yml` stays
+in the tree for manual use after merge to `main`: GitHub does
+not list or dispatch workflows that exist only on a non-default
+branch, so the dispatch-only file alone cannot land the lockfile
+from this branch. After the lockfile lands, every Rust
+CI job verifies it with `cargo generate-lockfile --locked`
+(which fails if `Cargo.toml` and the lockfile disagree) before
+building; before it lands, the same jobs print that no lockfile
+exists yet instead of failing. A lockfile produced any other way
+(by hand, by copying, or by a different manifest) is not
+accepted: regenerate it with the workflow and say so.
+
+### 15.9 Performance concern: high CPU usage (user-reported, unmeasured)
+
+The user has reported high CPU usage. Status: USER-REPORTED and
+UNMEASURED. No measurement, profile, or reproduction exists in
+this repository, and no cause is claimed here: in particular, no
+code path (rendering loop, timers, DSP graph, or anything else)
+is named as the cause, because none has been measured. This item
+is recorded as a roadmap/deferred investigation, not as a
+diagnosed defect and not as fixed work:
+
+1. Reproduce on a stated machine and build, with the exact
+   conditions (idle player vs playing, catalog loaded or not,
+   EQ/DSP on or off) recorded.
+2. Measure with the platform profiler and record CPU per
+   process/thread before changing anything.
+3. Only then propose a fix, with before/after measurements.
+
+Do not describe this concern as resolved, improved, or explained
+until steps 1-3 are recorded. Do not add speculative
+optimizations in its name.
+
+### 15.10 Android startup, offline independence, and direct import
+
+Real-device report (December 2026, ARM64 APK from the distribution
+branch): a multi-minute black screen before the UI appeared, and an
+empty online library while the website worked. Both root causes
+were found in code, not assumed:
+
+1. Startup: `index.html` loaded eight font stylesheets from a CDN
+   as render-blocking links. Browsers block first paint and body
+   script execution on pending stylesheets, and the intro overlay
+   is dismissed only by script, so a slow or unreachable CDN left
+   a black screen for minutes. The font links now load
+   asynchronously (`media="print"` with an `onload` swap to
+   `all`, plus a `noscript` fallback) and the fonts themselves
+   are unchanged. The service worker was checked and is not a
+   cause: it registers on window `load` and never caches API or
+   media responses.
+2. Empty library: the Android WebView origin
+   `http://tauri.localhost` was missing from the Worker
+   `ALLOWED_ORIGINS` (see §15.2). The fix is the allowlist
+   change only; no `corsHeaders()` logic changed, and website
+   behavior is unchanged.
+
+Behavior after the fix:
+
+- Boot order: local CSS and scripts load, the UI renders, then
+  the manifest fetch runs asynchronously. The manifest fetch
+  aborts after 12 seconds (`MANIFEST_TIMEOUT_MS` in `js/app.js`)
+  and retries once after 1.5 seconds; after that the catalog
+  shows an error state with a working Retry button. The player,
+  local playback, and import never wait on the catalog.
+- "Your files & imports" appears on the home page, the music
+  page, and a Files & imports tab on the library page, in all
+  cases regardless of catalog state. Local files use the system
+  picker or drag and drop, play through the existing engine
+  with EQ and visualizer, and are never uploaded or persisted.
+- Import Online Music: paste a direct audio URL. Validation
+  (`js/media-import.js`, unit-tested without a browser) accepts
+  absolute `http://` and `https://` URLs only and rejects empty,
+  overlong, non-URL, wrong-scheme, and hostless input with a
+  specific message. A missing audio extension is a warning, not
+  a rejection. A CORS probe (HEAD, 6 s timeout) decides the
+  playback path: a CORS-clean URL plays through the Audio
+  Studio graph; a URL whose server sends no CORS headers plays
+  through a second, graph-less audio element so playback still
+  works. If the graph path errors, the player retries once
+  through the direct element. Imports are never uploaded, never
+  added to the catalog, and never persisted.
+- Limits, stated honestly: direct imports have no EQ, no
+  visualizer (the visualizer draws synthetic motion instead of
+  reading stale analyser data), and playback rate follows the
+  EQ rate setting only as a best effort. Web page URLs are not
+  playable; no server-side fetching of arbitrary URLs exists.
+  Imported durations fill in from media metadata after load.
+- Observation: `window.SONORA_BOOT` exposes `firstRenderMs`,
+  `catalogMs`, and `catalogStatus` (ready, error, or loading),
+  measured from script start. On a device, read
+  `JSON.stringify(window.SONORA_BOOT)` in the WebView console.
+  No device timing is claimed from CI or from this repository:
+  cold-start measurement on a real device remains the owner's
+  step, and the multi-minute black screen is confirmed fixed
+  only by that retest.
+- Tests: `tests/import-startup.test.js` covers URL validation,
+  titles, extension warnings, non-blocking fonts, the bounded
+  manifest fetch, section independence, the dual-element
+  fallback, and the allowlist. The full frontend suite and the
+  full Worker suite run in CI; the Worker dry-run build needs
+  wrangler and does not run on machines without it.
 
 ## 16. PWA deployment notes
 

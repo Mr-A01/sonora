@@ -25,7 +25,15 @@ export function fail(status, code, message, extra = {}) {
  * never allowed with a null origin (browsers reject that combination
  * anyway). The webhook, signed-preview, health, and OAuth routes never opt
  * in, so their responses keep the strict allowlist behavior.
- */
+ *
+ * Android and Windows WebViews: Tauri v2 serves the app from
+ * `http://tauri.localhost` by default (custom schemes cannot be served by
+ * the system WebViews there), so the Android app sends
+ * `Origin: http://tauri.localhost`. Both `http://tauri.localhost` and the
+ * opt-in `https://tauri.localhost` variant are allowlisted in
+ * configuration alongside `tauri://localhost`; they serve the same public,
+ * credential-free catalog data, and the allowlist check above stays an
+ * exact match, so no other origin gains access. */
 export function corsHeaders(request, env, { allowOpaqueOrigin = false } = {}) {
   const origin = request.headers.get('origin');
   const allowed = String(env.ALLOWED_ORIGINS || '')

@@ -1,0 +1,200 @@
+# SONORA Linux DEB + AppImage (Tauri 2 + WebKitGTK).
+#
+# Linux only, x86_64 only, built on ubuntu-22.04 (old-glibc baseline
+# so the binaries run on more distributions than a 24.04 build would).
+# The apt set and artifact-collection shape reuse the retired
+# desktop/tauri-linux workflow skeleton; its unpinned CLI, missing
+# validation, missing checksums, icons, docs, and tests are all
+# superseded and are NOT reused.
+#
+# DEB: the bundler writes the control file from bundle.linux.deb.
+# This job reads the REAL control file and asserts the webkit/gtk/
+# gstreamer dependency entries (no invented versions), installs the
+# package, validates the desktop entry, smoke-tests the installed
+# binary under Xvfb, and removes it again.
+#
+# AppImage regression guard: the December 3 AppImage failure bundled
+# GStreamer core libraries without the plugin modules and rewrote
+# the plugin search path, so WebKitGTK could not find appsrc,
+# autoaudiosink, giostreamsrc, or decodebin and logged GLib/GStreamer
+# criticals. bundle.linux.appimage.bundleMediaFramework is false, so
+# the AppImage must bundle NO GStreamer runtime: this job extracts
+# the AppImage and fails if any libgstreamer/libgst .so is inside.
+# The smoke test greps for the same element/critical failure
+# patterns. FUSE (libfuse2) is a HOST requirement for running an
+# AppImage directly; it is not bundled, and the CI smoke test runs
+# the extracted AppRun so it does not depend on FUSE on the runner.
+#
+# Both artifacts get SHA256 sidecars. No production secrets are
+# used. No pages concurrency group is used.
+#
+# Triggers: pushes to release/desktop-distribution and main, v* tags,
+# PRs to main, manual dispatch.
+#
+# NOTE: this file cannot be pushed through the GitHub API (403 on
+# .github/workflows/* paths). It must be applied through the GitHub
+# web UI before CI can run. Until then, no DEB/AppImage artifact may
+# be claimed.
+
+name: SONORA Linux (DEB + AppImage)
+
+on:
+  push:
+    branches: [release/desktop-distribution, main]
+    tags: ['v*']
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Build + validate DEB and AppImage
+    runs-on: ubuntu-22.04
+    timeout-minutes: 60
+    steps:
+      - name: Check out
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+      - name: Set up Node.js
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: '22'
+      - name: Run frontend tests
+        run: node --test tests/*.test.js
+      - name: Install system dependencies
+        run: |
+          sudo apt-get update
+          # No explicit libsoup dev package: libwebkit2gtk-4.1-dev
+          # declares libsoup-3.0-dev as a dependency (verified in
+          # both jammy and noble package data), so apt installs the
+          # right one transitively. Naming it explicitly broke the
+          # install on the first run.
+          sudo apt-get install -y libwebkit2gtk-4.1-dev build-essential curl wget file libxdo-dev libssl-dev libayatana-appindicator3-dev librsvg2-dev pkg-config libfuse2 xvfb desktop-file-utils
+      - name: Install stable Rust
+        uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1 (stable)
+        with:
+          toolchain: stable
+      # cargo metadata --locked verifies the lockfile against the manifests
+      # without re-resolving. `cargo generate-lockfile` rebuilds the resolve
+      # against the live index (broke on PR #16 when memchr 2.8.4 was
+      # published), and --offline fails on fresh runners with an empty
+      # registry cache ("no matching package named serde"). metadata --locked
+      # errors only when the lockfile is stale against Cargo.toml.
+      # The guard is not weakened.
+      - name: Verify Cargo.lock currency when a lockfile exists
+        run: |
+          if [ -f src-tauri/Cargo.lock ]; then
+            echo 'Cargo.lock present: verifying it is current (--locked check)'
+            cargo metadata --locked --format-version 1 --manifest-path src-tauri/Cargo.toml > /dev/null
+          else
+            echo 'No Cargo.lock yet: exact crate pins in Cargo.toml are the determinism mechanism (see OPERATIONS §15.8)'
+          fi
+      - name: Install Tauri CLI (pinned, never ^2)
+        run: cargo install tauri-cli --version "=2.13.0"
+      - name: Stage the player
+        run: node scripts/stage-desktop.mjs
+      - name: Build DEB + AppImage (explicit --bundles selection)
+        working-directory: src-tauri
+        # linuxdeploy deploys the full ldd closure of the WebKitGTK
+        # binaries, which includes the GStreamer shared libraries even
+        # though bundleMediaFramework is false (that flag only suppresses
+        # the plugin directory and the asset plugin copy). The AppImage
+        # must bundle no GStreamer runtime and use the host libraries
+        # instead, so the libraries are excluded with linuxdeploy's own
+        # LINUXDEPLOY_EXCLUDED_LIBRARIES mechanism (semicolon-separated
+        # fnmatch patterns; the regression check below still enforces
+        # the result). The DEB bundler does not run linuxdeploy, so the
+        # DEB is unaffected by this variable.
+        env:
+          LINUXDEPLOY_EXCLUDED_LIBRARIES: "libgst*.so*;libgstreamer*.so*"
+        run: cargo tauri build --bundles deb,appimage
+      - name: Collect bundles
+        run: |
+          mkdir -p dist-deb dist-appimage
+          ls -l src-tauri/target/release/bundle/deb/ src-tauri/target/release/bundle/appimage/
+          DEB_COUNT=$(ls src-tauri/target/release/bundle/deb/*.deb | wc -l)
+          IMG_COUNT=$(ls src-tauri/target/release/bundle/appimage/*.AppImage | wc -l)
+          echo "deb files: $DEB_COUNT, AppImage files: $IMG_COUNT (expect exactly 1 each)"
+          [ "$DEB_COUNT" -eq 1 ]
+          [ "$IMG_COUNT" -eq 1 ]
+          cp src-tauri/target/release/bundle/deb/*.deb dist-deb/
+          cp src-tauri/target/release/bundle/appimage/*.AppImage dist-appimage/
+          ls -l dist-deb/ dist-appimage/
+      - name: Validate DEB control file (read the real one)
+        run: |
+          DEB=$(echo dist-deb/*.deb)
+          echo "deb: $DEB"
+          dpkg-deb --info "$DEB" | tee /tmp/deb-info.txt
+          dpkg-deb --field "$DEB" Package Version Architecture Depends | tee /tmp/deb-control.txt
+          grep -q '^Package: sonora$' /tmp/deb-control.txt
+          grep -q '^Version: 0.1.1' /tmp/deb-control.txt
+          grep -q '^Architecture: amd64$' /tmp/deb-control.txt
+          for dep in libwebkit2gtk-4.1-0 libgtk-3-0 libgstreamer1.0-0 gstreamer1.0-plugins-base gstreamer1.0-plugins-good gstreamer1.0-plugins-bad gstreamer1.0-libav; do
+            grep -q "$dep" /tmp/deb-control.txt || { echo "MISSING DECLARED DEP: $dep"; exit 1; }
+          done
+      - name: Install DEB, validate, smoke-test, remove
+        run: |
+          DEB=$(echo dist-deb/*.deb)
+          sudo apt-get install -y "./$DEB"
+          test -x /usr/bin/sonora
+          desktop-file-validate /usr/share/applications/SONORA.desktop
+          ldd /usr/bin/sonora | tee /tmp/deb-ldd.txt
+          if grep -q 'not found' /tmp/deb-ldd.txt; then echo 'MISSING LINKED LIBRARIES'; exit 1; fi
+          grep -q 'libwebkit2gtk-4.1' /tmp/deb-ldd.txt
+          RC=0
+          xvfb-run -a -s '-screen 0 1280x800x24' timeout -s TERM 20 /usr/bin/sonora > /tmp/sonora-deb-smoke.log 2>&1 || RC=$?
+          echo "smoke exit code: $RC (124 = still running when the timeout fired)"
+          cat /tmp/sonora-deb-smoke.log
+          [ "$RC" -eq 124 ]
+          if grep -qiE 'critical.*gst|gst.*critical|element .* not found|gstreamer.*not found' /tmp/sonora-deb-smoke.log; then
+            echo 'FATAL GSTREAMER/GLIB PATTERN IN SMOKE LOG'
+            exit 1
+          fi
+          sudo apt-get remove -y sonora
+          test ! -e /usr/bin/sonora
+          echo 'DEB VALIDATION PASSED'
+      - name: AppImage regression check (no bundled GStreamer runtime) + smoke test
+        run: |
+          IMG=$(echo dist-appimage/*.AppImage)
+          echo "appimage: $IMG"
+          file "$IMG"
+          rm -rf /tmp/sonora-appimage-extract
+          mkdir -p /tmp/sonora-appimage-extract
+          (cd /tmp/sonora-appimage-extract && "$GITHUB_WORKSPACE/$IMG" --appimage-extract >/dev/null)
+          echo '--- bundled shared libraries mentioning gstreamer ---'
+          GST_SO=$(find /tmp/sonora-appimage-extract/squashfs-root -name 'libgst*.so*' -o -name 'libgstreamer*.so*' | tee /tmp/appimage-gst.txt || true)
+          cat /tmp/appimage-gst.txt
+          if [ -n "$GST_SO" ]; then echo 'REGRESSION: AppImage bundles GStreamer runtime libraries (Dec 3 failure)'; exit 1; fi
+          echo 'no bundled GStreamer runtime libraries: regression check passed'
+          RC=0
+          xvfb-run -a -s '-screen 0 1280x800x24' timeout -s TERM 20 /tmp/sonora-appimage-extract/squashfs-root/AppRun > /tmp/sonora-appimage-smoke.log 2>&1 || RC=$?
+          echo "smoke exit code: $RC (124 = still running when the timeout fired)"
+          cat /tmp/sonora-appimage-smoke.log
+          [ "$RC" -eq 124 ]
+          if grep -qiE 'critical.*gst|gst.*critical|element .* not found|gstreamer.*not found|appsrc.*not found|autoaudiosink.*not found|giostreamsrc.*not found|decodebin.*not found' /tmp/sonora-appimage-smoke.log; then
+            echo 'FATAL GSTREAMER/GLIB PATTERN IN SMOKE LOG'
+            exit 1
+          fi
+          echo 'APPIMAGE VALIDATION PASSED'
+      - name: Write SHA256 sidecars
+        run: |
+          (cd dist-deb && for f in *; do sha256sum "$f" > "$f.sha256"; done)
+          (cd dist-appimage && for f in *; do sha256sum "$f" > "$f.sha256"; done)
+          ls -l dist-deb/ dist-appimage/
+          cat dist-deb/*.sha256 dist-appimage/*.sha256
+      - name: Upload DEB artifacts
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: SONORA-linux-deb
+          path: dist-deb/*
+          if-no-files-found: error
+          retention-days: 30
+      - name: Upload AppImage artifacts
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: SONORA-linux-appimage
+          path: dist-appimage/*
+          if-no-files-found: error
+          retention-days: 30
