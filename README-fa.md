@@ -104,7 +104,7 @@ Worker، اتصال Dropbox و ثبت وبهوک در
 
 ```bash
 # نخست هش را بررسی کنید، سپس از هر پوشه‌ای اجرا کنید (مرحلهٔ نصب ندارد)
-# SONORA-0.1.1-windows-x64-portable.exe
+# SONORA-0.1.2-windows-x64-portable.exe
 ```
 
 این فایل امضا نشده است (SmartScreen ویندوز در اولین اجرا هشدار
@@ -114,18 +114,18 @@ WebView2 برنامه نمی‌تواند رندر کند؛ در این صورت
 Runtime را از مایکروسافت نصب کنید و دوباره اجرا کنید. هیچ موتور
 مرورگری داخل فایل نیست.
 
-### اندروید: چهار APK (نسخهٔ ۰٫۱٫۱)
+### اندروید: چهار APK (نسخهٔ ۰٫۱٫۲)
 
 | فایل | نصب روی |
 |---|---|
-| `SONORA-0.1.1-android-universal.apk` | هر دستگاه پشتیبانی‌شده (بزرگ‌ترین فایل) |
-| `SONORA-0.1.1-android-arm64-v8a.apk` | گوشی‌های ۶۴ بیتی ARM جدید |
-| `SONORA-0.1.1-android-armeabi-v7a.apk` | دستگاه‌های ۳۲ بیتی ARM، از جمله گونهٔ احتمالی Galaxy S6 (روی S6 واقعی بررسی نشده است) |
-| `SONORA-0.1.1-android-x86_64.apk` | شبیه‌سازها و دستگاه‌های x86 ۶۴ بیتی |
+| `SONORA-0.1.2-android-universal.apk` | هر دستگاه پشتیبانی‌شده (بزرگ‌ترین فایل) |
+| `SONORA-0.1.2-android-arm64-v8a.apk` | گوشی‌های ۶۴ بیتی ARM جدید |
+| `SONORA-0.1.2-android-armeabi-v7a.apk` | دستگاه‌های ۳۲ بیتی ARM، از جمله گونهٔ احتمالی Galaxy S6 (روی S6 واقعی بررسی نشده است) |
+| `SONORA-0.1.2-android-x86_64.apk` | شبیه‌سازها و دستگاه‌های x86 ۶۴ بیتی |
 
 ```bash
 # نصب یک APK روی دستگاه متصل (نخست sideloading را فعال کنید)
-adb install SONORA-0.1.1-android-arm64-v8a.apk
+adb install SONORA-0.1.2-android-arm64-v8a.apk
 ```
 
 APKهایی که بدون رمزهای امضای مالک ساخته شده‌اند، با یک کلید
@@ -152,7 +152,7 @@ APKهایی که بدون رمزهای امضای مالک ساخته شده‌�
 
 ```bash
 # نصب (از فایل ضمیمه‌شده در GitHub Release)
-sudo pacman -U ./sonora-bin-0.1.1-1-x86_64.pkg.tar.zst
+sudo pacman -U ./sonora-bin-0.1.2-1-x86_64.pkg.tar.zst
 
 # اجرا (در منوی دسکتاپ هم با نام SONORA هست)
 sonora
@@ -171,7 +171,7 @@ sudo pacman -Rns sonora-bin
 
 ```bash
 # نصب (از فایل ضمیمه‌شده در GitHub Release؛ وابستگی‌های زمان اجرا را خودش حل می‌کند)
-sudo apt-get install ./sonora_0.1.1_amd64.deb
+sudo apt-get install ./sonora_0.1.2_amd64.deb
 
 # اجرا
 sonora
@@ -188,15 +188,15 @@ sudo apt-get remove sonora
 
 ```bash
 # اجرایی کنید و اجرا کنید (به FUSE یا همان libfuse2 روی میزبان نیاز دارد)
-chmod +x SONORA_0.1.1_amd64.AppImage
-./SONORA_0.1.1_amd64.AppImage
+chmod +x SONORA_0.1.2_amd64.AppImage
+./SONORA_0.1.2_amd64.AppImage
 ```
 
 نام فایل AppImage از قرارداد نام‌گذاری bundler می‌آید و در اولین
 اجرای سبز CI تأیید می‌شود. این بسته از کتابخانه‌ها و افزونه‌های
 GTK، WebKitGTK و GStreamer میزبان استفاده می‌کند و هیچ runtimeای از
 GStreamer را bundle نمی‌کند. بدون FUSE روی میزبان، آن را استخراج
-کنید: `./SONORA_0.1.1_amd64.AppImage --appimage-extract` و سپس
+کنید: `./SONORA_0.1.2_amd64.AppImage --appimage-extract` و سپس
 `squashfs-root/AppRun` را اجرا کنید.
 
 ## 🧪 تست‌ها
